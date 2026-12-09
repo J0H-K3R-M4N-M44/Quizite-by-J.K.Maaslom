@@ -2,12 +2,13 @@ document.addEventListener("DOMContentLoaded", () => {
   const API = {
     start: "api/start.php",
     grade: "api/grade.php",
-    preferences: "api/preferences.php"
+    preferences: "api/preferences.php",
+    finish: "api/finish.php"
   };
 
-  // Client UI state synced with PHP session endpoints
   const state = {
     mode: "practice",
+    topic: "all",
     questions: [],
     currentIndex: 0,
     score: 0,
@@ -22,7 +23,6 @@ document.addEventListener("DOMContentLoaded", () => {
     timerId: null
   };
 
-  // DOM References
   const appShell = document.getElementById("app-shell");
   const drawerToggleBtn = document.getElementById("drawer-toggle-btn");
   const drawerCloseBtn = document.getElementById("drawer-close-btn");
@@ -32,7 +32,8 @@ document.addEventListener("DOMContentLoaded", () => {
   const views = {
     hero: document.getElementById("hero-view"),
     stage: document.getElementById("stage-view"),
-    summary: document.getElementById("summary-view")
+    summary: document.getElementById("summary-view"),
+    history: document.getElementById("history-view")
   };
 
   const statMode = document.getElementById("stat-mode");
@@ -62,7 +63,11 @@ document.addEventListener("DOMContentLoaded", () => {
   const feedbackRationale = document.getElementById("feedback-rationale");
   const nextQuestionBtn = document.getElementById("next-question-btn");
 
-  // Push Drawer Toggle
+  const historyList = document.getElementById("history-list");
+  const historyStatusNote = document.getElementById("history-status-note");
+  const refreshHistoryBtn = document.getElementById("refresh-history-btn");
+  const viewHistoryBtn = document.getElementById("view-history-btn");
+
   function setDrawerOpen(isOpen) {
     appShell.classList.toggle("is-drawer-open", isOpen);
     drawerToggleBtn.setAttribute("aria-expanded", String(isOpen));
@@ -74,7 +79,6 @@ document.addEventListener("DOMContentLoaded", () => {
 
   drawerCloseBtn.addEventListener("click", () => setDrawerOpen(false));
 
-  // Sidebar View Navigation
   document.querySelectorAll("[data-nav]").forEach((btn) => {
     btn.addEventListener("click", () => {
       switchView(btn.dataset.nav);
@@ -88,9 +92,12 @@ document.addEventListener("DOMContentLoaded", () => {
     document.querySelectorAll("[data-nav]").forEach((btn) => {
       btn.classList.toggle("is-active", btn.dataset.nav === viewName);
     });
+
+    if (viewName === "history") {
+      loadPastRuns();
+    }
   }
 
-  // Helper for JSON requests to PHP endpoints
   async function postJson(url, payload) {
     const response = await fetch(url, {
       method: "POST",
@@ -126,7 +133,6 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  // Save Preference to api/preferences.php
   confirmIdToggle.addEventListener("change", async () => {
     const previousValue = state.confirmIdentification;
     const nextValue = confirmIdToggle.checked;
@@ -142,7 +148,6 @@ document.addEventListener("DOMContentLoaded", () => {
         confirmIdToggle.checked = state.confirmIdentification;
       }
     } catch (error) {
-      // Revert UI state if saving to session fails
       state.confirmIdentification = previousValue;
       confirmIdToggle.checked = previousValue;
       alert(`Could not save preference: ${error.message}`);
@@ -151,11 +156,22 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  // Timer Helpers
   function formatTime(totalSeconds) {
     const mins = String(Math.floor(totalSeconds / 60)).padStart(2, "0");
     const secs = String(totalSeconds % 60).padStart(2, "0");
     return `${mins}:${secs}`;
+  }
+
+  function formatDateLabel(isoOrSqlDate) {
+    if (!isoOrSqlDate) return "Recorded";
+    const parsed = new Date(isoOrSqlDate);
+    if (Number.isNaN(parsed.getTime())) return isoOrSqlDate;
+    return parsed.toLocaleString([], {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit"
+    });
   }
 
   function startTimer() {
@@ -175,7 +191,6 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  // Start Game Run via api/start.php
   document.querySelectorAll("[data-start-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       startGame(btn.dataset.startMode);
@@ -201,6 +216,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       state.mode = data.mode || mode;
+      state.topic = data.topic || selectedTopic;
       state.questions = data.questions;
       state.currentIndex = 0;
       state.score = Number(data.score || 0);
@@ -225,7 +241,6 @@ document.addEventListener("DOMContentLoaded", () => {
     statScore.textContent = `Score: ${state.score}`;
   }
 
-  // Render Current Question
   function renderQuestion() {
     const q = state.questions[state.currentIndex];
     if (!q) return;
@@ -268,7 +283,6 @@ document.addEventListener("DOMContentLoaded", () => {
     updateTopStats();
   }
 
-  // Select Option Card
   function selectOption(index) {
     if (state.isAnswered || state.isSubmitting) return;
     state.selectedOptionIndex = index;
@@ -283,7 +297,6 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  // Form Submission
   answerForm.addEventListener("submit", (event) => {
     event.preventDefault();
     if (state.isAnswered || state.isSubmitting) return;
@@ -341,7 +354,6 @@ document.addEventListener("DOMContentLoaded", () => {
     identificationInput.focus();
   });
 
-  // Grade Answer via api/grade.php
   async function submitGradeRequest(payload) {
     const q = state.questions[state.currentIndex];
     if (!q) return;
@@ -407,7 +419,6 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  // Next Question / Finish
   nextQuestionBtn.addEventListener("click", () => {
     if (state.currentIndex + 1 < state.questions.length) {
       state.currentIndex += 1;
@@ -417,12 +428,13 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  function finishRun() {
+  async function finishRun() {
     stopTimer();
     const total = state.total || state.questions.length;
-    const pct = total > 0 ? Math.round((state.score / total) * 100) : 0;
+    const score = state.score;
+    const pct = total > 0 ? Math.round((score / total) * 100) : 0;
 
-    document.getElementById("sum-score").textContent = `${state.score} / ${total}`;
+    document.getElementById("sum-score").textContent = `${score} / ${total}`;
     document.getElementById("sum-accuracy").textContent = `${pct}%`;
     document.getElementById("sum-time").textContent = formatTime(state.secondsElapsed);
 
@@ -440,7 +452,102 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     switchView("summary");
+
+    try {
+      const response = await postJson(API.finish, {
+        mode: state.mode,
+        topic: state.topic,
+        score,
+        total,
+        secondsElapsed: state.secondsElapsed,
+        missed: state.missed
+      });
+
+      if (Array.isArray(response.runs)) {
+        renderHistoryList(response.runs);
+      }
+    } catch {
+      // Summary still displays cleanly even if logging fails
+    }
   }
+
+  function renderHistoryList(runs) {
+    historyList.innerHTML = "";
+
+    if (!Array.isArray(runs) || runs.length === 0) {
+      historyList.innerHTML = '<p class="helper-note">No completed runs saved yet.</p>';
+      return;
+    }
+
+    runs.forEach((run) => {
+      const total = Number(run.total || 0);
+      const score = Number(run.score || 0);
+      const pct = typeof run.accuracy === "number"
+        ? run.accuracy
+        : total > 0
+          ? Math.round((score / total) * 100)
+          : 0;
+      const modeLabel = run.mode === "exam" ? "Exam Sim" : "Practice";
+      const topicLabel = run.topic && run.topic !== "all" ? run.topic : "All Topics";
+      const timeLabel = formatTime(Number(run.secondsElapsed || 0));
+      const dateLabel = formatDateLabel(run.recordedAt);
+      const missedItems = Array.isArray(run.missed) ? run.missed : [];
+
+      const card = document.createElement("article");
+      card.className = "history-item";
+
+      const missedHtml =
+        missedItems.length > 0
+          ? `<details class="history-missed-details">
+               <summary>Missed Items (${missedItems.length})</summary>
+               <ul>
+                 ${missedItems
+                   .map(
+                     (m) =>
+                       `<li><strong>${m.prompt}</strong> — Your answer: <em>${m.userAnswer}</em> | Correct: <strong>${m.correctAnswer}</strong></li>`
+                   )
+                   .join("")}
+               </ul>
+             </details>`
+          : "";
+
+      card.innerHTML = `
+        <div class="history-item-head">
+          <strong>${modeLabel} • ${score} / ${total} (${pct}%)</strong>
+          <span class="badge badge-topic">${topicLabel}</span>
+        </div>
+        <div class="history-meta">Time: ${timeLabel} • ${dateLabel}</div>
+        ${missedHtml}
+      `;
+
+      historyList.appendChild(card);
+    });
+  }
+
+  async function loadPastRuns() {
+    historyStatusNote.textContent = "Loading saved runs...";
+    try {
+      const response = await fetch(API.finish, {
+        method: "GET",
+        headers: { Accept: "application/json" }
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data || data.ok === false) {
+        throw new Error((data && data.error) || "Could not load past runs.");
+      }
+
+      renderHistoryList(data.runs || []);
+      historyStatusNote.textContent = "Showing runs stored in JSON primary store with MySQL backup.";
+    } catch (error) {
+      historyStatusNote.textContent = `Could not load history: ${error.message}`;
+    }
+  }
+
+  refreshHistoryBtn.addEventListener("click", loadPastRuns);
+
+  viewHistoryBtn.addEventListener("click", () => {
+    switchView("history");
+  });
 
   document.getElementById("replay-btn").addEventListener("click", () => {
     startGame(state.mode);
@@ -451,7 +558,6 @@ document.addEventListener("DOMContentLoaded", () => {
     switchView("hero");
   });
 
-  // Ergonomic Keyboard Shortcuts: 1-4 or Q, W, E, R -> A, B, C, D
   const KEY_TO_INDEX = {
     "1": 0,
     q: 0,
@@ -469,7 +575,6 @@ document.addEventListener("DOMContentLoaded", () => {
     const q = state.questions[state.currentIndex];
     if (!q) return;
 
-    // Ignore option shortcuts while typing in the identification input
     if (document.activeElement === identificationInput) return;
 
     if (q.type === "mcq" && !state.isAnswered && !state.isSubmitting) {
@@ -487,6 +592,5 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  // Sync saved session preference on initial page load
   loadPreferences();
 });

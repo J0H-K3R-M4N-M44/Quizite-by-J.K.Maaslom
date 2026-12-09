@@ -3,6 +3,34 @@
     "id": 1,
     "topic": "Professional Ethics",
     "type": "mcq",
+    "prompt": "A skilled carpenter builds custom furniture requiring precision and non-mechanized craftsmanship, yet carpentry is not classified as a profession like medicine or law. Which criterion most clearly distinguishes a profession from carpentry?",
+    "options": [
+      "Substantial judgment, discretion, and formal education",
+      "Higher physical endurance and seasonal demand",
+      "Use of manual hand tools rather than power machinery",
+      "Working directly for individual household clients"
+    ],
+    "answerIndex": 0,
+    "rationale": "Professions involve extensive formal education, societal recognition/self-regulation, and substantial independent judgment and discretion rather than primarily manual or routine craft."
+  },
+  {
+    "id": 2,
+    "topic": "Professional Ethics",
+    "type": "mcq",
+    "prompt": "Paid athletes often possess extraordinary physical skills that cannot be mechanized, yet they do not meet the first attribute of a profession in their athletic roles. Why?",
+    "options": [
+      "Athletic choices lack consequential professional judgment and discretion",
+      "Athletes rarely train under formal coaches or rules",
+      "Sports leagues prohibit individual decision-making",
+      "Physical exertion is legally excluded from occupational ethics"
+    ],
+    "answerIndex": 0,
+    "rationale": "Even when physical skill is non-mechanizable, paid athletics lacks the substantial professional judgment and discretion characteristic of professions."
+  },
+  {
+    "id": 3,
+    "topic": "Professional Ethics",
+    "type": "mcq",
     "prompt": "A lead systems architect independently selects a fault-tolerant storage design for a client's financial ledger while withholding sensitive client details from casual conversation with colleagues. How do these two actions map onto the two senses of 'discretion' in professional ethics?",
     "options": [
       "Autonomous choice paired with confidential conduct",
@@ -11,24 +39,289 @@
       "Employer loyalty paired with open-source licensing"
     ],
     "answerIndex": 0,
-    "rationale": "Discretion in professional ethics carries two meanings: exercising independent, sound professional judgment in technical choices and maintaining confidentiality regarding sensitive client information."
+    "rationale": "Discretion in professional ethics carries two meanings: exercising autonomous professional judgment in technical choices and maintaining confidentiality over sensitive client information."
   },
   {
-    "id": 2,
+    "id": 4,
+    "topic": "Professional Ethics",
+    "type": "mcq",
+    "prompt": "Why must an independent computing professional society remain independent of any single employer, government, or political cause?",
+    "options": [
+      "Institutional interests can clash with ethical principles",
+      "Independent groups do not need technical standards",
+      "Employers cannot participate in public policy debates",
+      "Political neutrality eliminates software bugs"
+    ],
+    "answerIndex": 0,
+    "rationale": "When institutional or political interests conflict with public welfare or professional standards, an independent society can uphold ethical principles without bias."
+  },
+  {
+    "id": 5,
+    "topic": "Professional Ethics",
+    "type": "mcq",
+    "prompt": "Unlike a steel beam or incandescent bulb whose wear-out patterns follow predictable physical degradation, a flight-control or medical-infusion program can fail due to flaws embedded during design. How does this shape 'software informed consent'?",
+    "options": [
+      "Design faults warrant candid disclosure of fault risks",
+      "Software needs no risk disclosure once tested once",
+      "Users must waive all safety expectations upon install",
+      "Physical wear rules apply identically to compiled code"
+    ],
+    "answerIndex": 0,
+    "rationale": "Because software failures often stem from subtle design or logic flaws rather than simple physical wear, developers must candidly disclose known fault likelihoods and unknown risks."
+  },
+  {
+    "id": 6,
+    "topic": "Professional Ethics",
+    "type": "mcq",
+    "prompt": "A senior systems architect is tasked with evaluating server bids for an employer, and one bidder is a firm co-owned by the architect's sibling. What is the proper ethical action?",
+    "options": [
+      "Recuse oneself from the bid evaluation",
+      "Score the sibling's firm higher to avoid family friction",
+      "Keep the relationship secret unless selected",
+      "Approve the bid if the price matches rivals"
+    ],
+    "answerIndex": 0,
+    "rationale": "Recusal prevents a personal or financial conflict of interest from compromising fair, objective professional judgment."
+  },
+  {
+    "id": 7,
+    "topic": "Professional Ethics",
+    "type": "mcq",
+    "prompt": "A developer writes a data-cleaning script on company-owned servers during paid work hours using proprietary datasets, then tries to sell it independently to a rival. Which duty to the employer is breached?",
+    "options": [
+      "Respecting employer intellectual property and secrets",
+      "Maintaining open-source peer review",
+      "Publishing benchmark results in academic journals",
+      "Providing free public support for internal tools"
+    ],
+    "answerIndex": 0,
+    "rationale": "Work created on company time and resources using proprietary assets belongs to or is bound by obligations to the employer, alongside confidentiality duties."
+  },
+  {
+    "id": 8,
+    "topic": "Professional Ethics",
+    "type": "mcq",
+    "prompt": "A researcher submits a conference paper that reproduces another author's conceptual framework and key phrasing without citation or acknowledgment. Which professional norm is breached?",
+    "options": [
+      "Collegiality through avoiding plagiarism",
+      "Software informed consent",
+      "Data minimization under privacy law",
+      "Hardware recycling compliance"
+    ],
+    "answerIndex": 0,
+    "rationale": "Proper attribution and academic honesty are core elements of collegiality and scholarly integrity."
+  },
+  {
+    "id": 9,
+    "topic": "Professional Ethics",
+    "type": "mcq",
+    "prompt": "Before a computing research manuscript is accepted into a scholarly journal, independent specialists in the field evaluate its validity and rigor. What professional mechanism is this?",
+    "options": [
+      "Peer review",
+      "Whistle-blowing",
+      "Recusal",
+      "Sandboxing"
+    ],
+    "answerIndex": 0,
+    "rationale": "Peer review uses independent subject-matter experts to assess research quality, methodology, and claims prior to publication."
+  },
+  {
+    "id": 10,
+    "topic": "Professional Ethics",
+    "type": "mcq",
+    "prompt": "Software engineers at a transit authority repeatedly raise internal alarms about hazardous flaws in an automated train control system, are ignored, and then leak the safety concerns to the press. Which concept describes this action?",
+    "options": [
+      "Whistle-blowing",
+      "Peer review",
+      "Disinformation",
+      "Digital diplomacy"
+    ],
+    "answerIndex": 0,
+    "rationale": "Disclosing serious public-safety or ethical concerns externally after internal channels fail is whistle-blowing, grounded in the paramount duty to public safety."
+  },
+  {
+    "id": 11,
+    "topic": "The Future of Globalization",
+    "type": "mcq",
+    "prompt": "How does technological advancement relate to globalization across time, cost, and cross-border activity?",
+    "options": [
+      "It reduces friction and interacts bidirectionally with demand",
+      "It only lowers costs without affecting demand",
+      "It eliminates national laws across borders",
+      "It operates independently of trade and communication"
+    ],
+    "answerIndex": 0,
+    "rationale": "Technology lowers cross-border communication and logistics friction while global demand simultaneously drives further technological innovation."
+  },
+  {
+    "id": 12,
+    "topic": "The Future of Globalization",
+    "type": "mcq",
+    "prompt": "A small food exporter in the Philippines uses an AI translation tool to translate product descriptions for foreign buyers. Why should a human review the output before publishing?",
+    "options": [
+      "AI can introduce errors, cultural mismatches, or legal claims",
+      "AI tools cannot process English or regional languages",
+      "Translated text loses all formatting automatically",
+      "Foreign markets ban machine-assisted drafting"
+    ],
+    "answerIndex": 0,
+    "rationale": "Automated translation can misstate ingredients, miss cultural nuances, or create misleading labeling and legal claims without human review."
+  },
+  {
+    "id": 13,
+    "topic": "The Future of Globalization",
+    "type": "mcq",
+    "prompt": "A logistics company tracks cold-chain vaccine shipments across borders using connected temperature sensors and records handoffs on a shared ledger. Which limitation applies specifically to the blockchain component?",
+    "options": [
+      "It cannot guarantee initial data entered is true",
+      "It cannot store timestamped ledger entries",
+      "It requires manual typing for every temperature reading",
+      "It replaces physical refrigeration in transit"
+    ],
+    "answerIndex": 0,
+    "rationale": "A distributed ledger secures recorded transactions once entered, but it cannot verify whether the underlying real-world or sensor input was accurate at entry ('garbage in, garbage out')."
+  },
+  {
+    "id": 14,
+    "topic": "The Future of Globalization",
+    "type": "mcq",
+    "prompt": "A multinational team collaborates on shared files and customer records through cloud computing services. What responsibility remains with the organization?",
+    "options": [
+      "Protecting data, managing access, and governing transfers",
+      "Absorbing all legal liability without access controls",
+      "Ignoring regional privacy rules when using cloud hosting",
+      "Relying solely on default passwords for convenience"
+    ],
+    "answerIndex": 0,
+    "rationale": "Using cloud infrastructure is a shared responsibility model; organizations must still enforce access controls, protect sensitive data, and comply with cross-border data rules."
+  },
+  {
+    "id": 15,
+    "topic": "The Future of Globalization",
+    "type": "mcq",
+    "prompt": "Why does the digital divide require looking beyond a simple 'yes or no' check on whether someone has an internet connection?",
+    "options": [
+      "Affordability, devices, accessibility, and skills shape use",
+      "Connection speed is identical across all regions",
+      "Language support never affects digital participation",
+      "Device ownership is uniform across households"
+    ],
+    "answerIndex": 0,
+    "rationale": "Meaningful participation depends not only on basic connectivity, but also on affordability, capable devices, accessibility, local language, and digital literacy."
+  },
+  {
+    "id": 16,
+    "topic": "The Future of Globalization",
+    "type": "mcq",
+    "prompt": "A municipality shifts all social-assistance applications exclusively to a web portal without assisted kiosks, offline options, or accessibility support, leaving low-income and elderly residents unable to apply. Which ethical issue is most directly highlighted?",
+    "options": [
+      "Digital inequality",
+      "Peer review",
+      "Source attribution",
+      "Hardware over-provisioning"
+    ],
+    "answerIndex": 0,
+    "rationale": "Digital-only service delivery without inclusive alternatives can exclude vulnerable populations and deepen digital inequality."
+  },
+  {
+    "id": 17,
+    "topic": "The Future of Globalization",
+    "type": "mcq",
+    "prompt": "An automated hiring tool trained on historical selection records systematically scores qualified women lower because past hiring favored men. What is the primary governance response?",
+    "options": [
+      "Audit training data and outcomes with human accountability",
+      "Deploy the model unmonitored to speed up hiring",
+      "Remove appeal avenues for rejected applicants",
+      "Assume historical data is automatically unbiased"
+    ],
+    "answerIndex": 0,
+    "rationale": "Addressing algorithmic bias requires auditing training data and outcomes, mitigating unfairness, and preserving clear human accountability."
+  },
+  {
+    "id": 18,
+    "topic": "The Future of Globalization",
+    "type": "mcq",
+    "prompt": "A hospital network suffers a ransomware attack after staff click convincing fake login emails. Which set of practices strengthens cybersecurity against such threats?",
+    "options": [
+      "MFA, timely patches, backups, and phishing training",
+      "Disabling updates and keeping one unbacked copy",
+      "Sharing passwords among shift supervisors",
+      "Ignoring suspicious login alerts during shifts"
+    ],
+    "answerIndex": 0,
+    "rationale": "Layered defenses—multi-factor authentication (MFA), timely patching, tested offline/isolated backups, and staff awareness training—substantially reduce breach and ransomware impact."
+  },
+  {
+    "id": 19,
+    "topic": "The Future of Globalization",
+    "type": "mcq",
+    "prompt": "Why is technology described as 'not politically neutral' in global politics?",
+    "options": [
+      "Control over infrastructure, data, and standards shapes power",
+      "Technical standards never affect trade or security",
+      "All states have identical access to chips and cables",
+      "Software rules apply without geopolitical context"
+    ],
+    "answerIndex": 0,
+    "rationale": "Decisions around undersea cables, cloud jurisdictions, semiconductors, and technical standards shape economic leverage, governance, and geopolitical power."
+  },
+  {
+    "id": 20,
+    "topic": "The Future of Globalization",
+    "type": "mcq",
+    "prompt": "A government proposes blanket, warrantless digital surveillance of all citizens' communications in the name of national security. Which standard is most directly violated by this approach?",
+    "options": [
+      "Necessity, proportionality, and legal safeguards",
+      "Open-source licensing norms",
+      "Peer-review publication timelines",
+      "E-waste recycling schedules"
+    ],
+    "answerIndex": 0,
+    "rationale": "Responsible security measures require a clear legal basis, necessity, proportionality to actual threats, and independent oversight rather than unchecked mass surveillance."
+  },
+  {
+    "id": 21,
     "topic": "The Future of Globalization",
     "type": "identification",
     "prompt": "Identify the Philippine statute (abbreviated law number) breached when a personal information controller collects excessive biometric data for a simple raffle and retains it indefinitely without a stated purpose.",
     "answer": "RA 10173",
     "caseSensitive": true,
-    "rationale": "Republic Act No. 10173 (Data Privacy Act of 2012) requires transparency, legitimate purpose, and proportionality—forbidding excessive collection and indefinite retention."
+    "rationale": "Republic Act No. 10173 (Data Privacy Act of 2012) mandates transparency, legitimate purpose, data minimization, and storage limitations."
   },
   {
-    "id": 3,
+    "id": 22,
     "topic": "The Future of Globalization",
     "type": "identification",
     "prompt": "Identify the information disorder category where genuine, unedited private information (such as a home address or medical record) is leaked specifically to inflict harm or harassment.",
     "answer": "Malinformation",
     "caseSensitive": false,
-    "rationale": "Malinformation involves sharing genuine information with the intent to cause harm, distinguishing it from misinformation (unintentional falsehood) and disinformation (deliberate fabrication)."
+    "rationale": "Malinformation uses true information with intent to harm, unlike misinformation (false information shared without harmful intent) or disinformation (deliberately fabricated falsehoods)."
+  },
+  {
+    "id": 23,
+    "topic": "The Future of Globalization",
+    "type": "identification",
+    "prompt": "Identify the false-information category (one word) when a well-meaning volunteer shares a false health claim believing it is true, without intent to deceive.",
+    "answer": "Misinformation",
+    "caseSensitive": false,
+    "rationale": "Misinformation is false or inaccurate information shared without an intent to mislead or cause harm."
+  },
+  {
+    "id": 24,
+    "topic": "The Future of Globalization",
+    "type": "identification",
+    "prompt": "Identify the networked-devices concept (standard acronym in exact case) used for connected sensors and smart equipment—such as cold-chain vaccine monitors—exchanging data over networks.",
+    "answer": "IoT",
+    "caseSensitive": true,
+    "rationale": "IoT stands for Internet of Things, referring to interconnected physical devices and sensors that collect and exchange data."
+  },
+  {
+    "id": 25,
+    "topic": "Professional Ethics",
+    "type": "identification",
+    "prompt": "Identify the ethical principle (two words) that asks whether affected people can challenge or review consequential automated decisions and whether meaningful human choice is preserved.",
+    "answer": "Human agency",
+    "caseSensitive": false,
+    "rationale": "Human agency emphasizes preserving human autonomy, meaningful choice, and avenues for review or contestation in automated systems."
   }
 ]

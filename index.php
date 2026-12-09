@@ -1,5 +1,4 @@
 <?php
-// Start session early so PHP state is ready when we connect the API endpoints
 session_start();
 ?>
 <!DOCTYPE html>
@@ -24,6 +23,7 @@ session_start();
         <button type="button" class="nav-item is-active" data-nav="hero">🏠 Setup &amp; Hero</button>
         <button type="button" class="nav-item" data-nav="stage">🎯 Active Stage</button>
         <button type="button" class="nav-item" data-nav="summary">📊 Summary</button>
+        <button type="button" class="nav-item" data-nav="history">📜 Past Runs</button>
       </nav>
 
       <div class="sidebar-section">
@@ -88,18 +88,18 @@ session_start();
             <span class="eyebrow">Social and Professional Issues • Final Term Prep</span>
             <h2>Master Professional Ethics &amp; The Future of Globalization</h2>
             <p class="hero-lead">
-              Built around the 50-point SP 301 exam blueprint (40 multiple-choice &amp; 5 identification items) with instant rationale feedback and ergonomic keyboard controls.
+              Built around the SP 301 review blueprint with multiple-choice and identification items, instant rationale feedback, ergonomic keyboard controls, and automatic JSON + MySQL run logging.
             </p>
 
             <div class="mode-grid">
               <div class="mode-card">
                 <h3>Exam Simulation</h3>
-                <p>Timed 45-question run (40 MC + 5 Identification) mirroring exam conditions.</p>
+                <p>Timed run mirroring exam conditions with server-side grading and run history logging.</p>
                 <button type="button" class="btn btn-primary" data-start-mode="exam">Start Exam Simulation</button>
               </div>
               <div class="mode-card">
                 <h3>Practice &amp; Mastery</h3>
-                <p>Untimed study mode with immediate explanations after every question.</p>
+                <p>Untimed study mode with immediate rationales after every question.</p>
                 <button type="button" class="btn btn-secondary" data-start-mode="practice">Start Practice Run</button>
               </div>
             </div>
@@ -117,7 +117,7 @@ session_start();
             <h2 class="question-prompt" id="q-prompt">Loading question...</h2>
 
             <form id="answer-form" novalidate>
-              <!-- Multiple Choice Container (Always in DOM, toggled via .is-hidden) -->
+              <!-- Multiple Choice Container -->
               <div class="options-grid" id="options-container" role="radiogroup" aria-labelledby="q-prompt">
                 <button type="button" class="option-card" data-index="0" data-key="A">
                   <span class="option-letter">A</span>
@@ -141,7 +141,7 @@ session_start();
                 </button>
               </div>
 
-              <!-- Identification Input Container (Always in DOM, toggled via .is-hidden) -->
+              <!-- Identification Input Container -->
               <div class="id-input-group is-hidden" id="identification-container">
                 <label for="identification-input" class="id-label">Type your answer:</label>
                 <input
@@ -207,7 +207,25 @@ session_start();
 
             <div class="summary-actions">
               <button type="button" class="btn btn-primary" id="replay-btn">Play Again</button>
-              <button type="button" class="btn btn-secondary" id="back-hero-btn">Back to Setup</button>
+              <button type="button" class="btn btn-secondary" id="view-history-btn">View Past Runs</button>
+              <button type="button" class="btn btn-ghost" id="back-hero-btn">Back to Setup</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: PAST RUNS HISTORY -->
+        <section class="view-panel is-hidden" id="history-view">
+          <div class="summary-card">
+            <div class="history-top">
+              <div>
+                <span class="eyebrow">Saved Attempts</span>
+                <h2>Past Runs History</h2>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="refresh-history-btn">Refresh</button>
+            </div>
+            <p class="helper-note" id="history-status-note">Loaded from JSON primary store with MySQL backup.</p>
+            <div class="history-list" id="history-list">
+              <p class="helper-note">No runs recorded yet.</p>
             </div>
           </div>
         </section>
