@@ -1,0 +1,33 @@
+CREATE DATABASE IF NOT EXISTS sp301_game
+  CHARACTER SET utf8mb4
+  COLLATE utf8mb4_unicode_ci;
+
+USE sp301_game;
+
+CREATE TABLE IF NOT EXISTS questions (
+  id INT UNSIGNED NOT NULL PRIMARY KEY,
+  topic VARCHAR(100) NOT NULL,
+  q_type ENUM('mcq', 'identification') NOT NULL,
+  prompt TEXT NOT NULL,
+  options_json JSON NULL,
+  correct_answer VARCHAR(255) NOT NULL,
+  case_sensitive TINYINT(1) NOT NULL DEFAULT 0,
+  rationale TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_preferences (
+  pref_key VARCHAR(100) NOT NULL PRIMARY KEY,
+  confirm_identification TINYINT(1) NOT NULL DEFAULT 1,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS quiz_runs (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  mode ENUM('exam', 'practice') NOT NULL,
+  topic VARCHAR(100) NOT NULL DEFAULT 'all',
+  score INT UNSIGNED NOT NULL DEFAULT 0,
+  total_items INT UNSIGNED NOT NULL DEFAULT 0,
+  seconds_elapsed INT UNSIGNED NOT NULL DEFAULT 0,
+  missed_json JSON NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);

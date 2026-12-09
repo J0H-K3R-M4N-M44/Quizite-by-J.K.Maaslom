@@ -1,0 +1,348 @@
+<?php
+/**
+ * Return a PDO connection to XAMPP MySQL, or null if MySQL is unavailable.
+ */
+function get_pdo_connection(): ?PDO
+{
+    static $pdo = null;
+    static $attempted = false;
+
+    if ($attempted) {
+        return $pdo;
+    }
+    $attempted = true;
+
+    $host = getenv('SP301_DB_HOST') ?: '127.0.0.1';
+    $port = getenv('SP301_DB_PORT') ?: '3306';
+    $db   = getenv('SP301_DB_NAME') ?: 'sp301_game';
+    $user = getenv('SP301_DB_USER') ?: 'root';
+    $pass = getenv('SP301_DB_PASS') ?: '';
+
+    $dsn = "mysql:host={$host};port={$port};dbname={$db};charset=utf8mb4";
+
+    try {
+        $pdo = new PDO($dsn, $user, $pass, [
+            PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            PDO::ATTR_EMULATE_PREPARES   => false,
+        ]);
+    } catch (PDOException $e) {
+        $pdo = null;
+    }
+
+    return $pdo;
+}
+
+function get_data_dir(): string
+{
+    return dirname(__DIR__, 2) . '/data';
+}
+
+function get_json_path(string $filename): string
+{
+    return get_data_dir() . '/' . ltrim($filename, '/');
+}
+
+/**
+ * Read a JSON file safely. Returns null if missing, unreadable, or invalid JSON.
+ */
+function read_json_store(string $filename): ?array
+{
+    $path = get_json_path($filename);
+    if (!is_file($path) || !is_readable($path)) {
+        return null;
+    }
+
+    $raw = file_get_contents($path);
+    if ($raw === false || trim($raw) === '') {
+        return null;
+    }
+
+    $decoded = json_decode($raw, true);
+    if (json_last_error() !== JSON_ERROR_NONE || !is_array($decoded)) {
+        return null;
+    }
+
+    return $decoded;
+}
+
+/**
+ * Write data to a JSON file using an exclusive file lock.
+ */
+function write_json_store(string $filename, array $data): bool
+{
+    $dir = get_data_dir();
+    if (!is_dir($dir) && !mkdir($dir, 0775, true) && !is_dir($dir)) {
+        return false;
+    }
+
+    $encoded = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE);
+    if ($encoded === false) {
+        return false;
+    }
+
+    $path = get_json_path($filename);
+    return file_put_contents($path, $encoded . PHP_EOL, LOCK_EX) !== false;
+}
+
+/**
+ * Normalize question rows from either JSON or MySQL into a consistent PHP array.
+ */
+function normalize_question_record(array $row): array
+{
+    $type = ($row['type'] ?? $row['q_type'] ?? 'mcq') === 'identification'
+        ? 'identification'
+        : 'mcq';
+
+    $options = $row['options'] ?? null;
+    if (is_string($options) && $options !== '') {
+        $decodedOptions = json_decode($options, true);
+        $options = is_array($decodedOptions) ? $decodedOptions : [];
+    } elseif (!is_array($options)) {
+        $options = [];
+    }
+
+    $question = [
+        'id'        => (int) ($row['id'] ?? 0),
+        'topic'     => (string) ($row['topic'] ?? 'Professional Ethics'),
+        'type'      => $type,
+        'prompt'    => (string) ($row['prompt'] ?? ''),
+        'rationale' => (string) ($row['rationale'] ?? ''),
+    ];
+
+    if ($type === 'mcq') {
+        $question['options'] = array_values($options);
+        if (isset($row['answerIndex'])) {
+            $question['answerIndex'] = (int) $row['answerIndex'];
+        } elseif (isset($row['correct_answer'])) {
+            $foundIndex = array_search((string) $row['correct_answer'], $question['options'], true);
+            $question['answerIndex'] = $foundIndex !== false ? (int) $foundIndex : 0;
+        } else {
+            $question['answerIndex'] = 0;
+        }
+    } else {
+        $question['answer'] = (string) ($row['answer'] ?? $row['correct_answer'] ?? '');
+        $question['caseSensitive'] = !empty($row['caseSensitive']) || !empty($row['case_sensitive']);
+    }
+
+    return $question;
+}
+
+/**
+ * Sync an array of normalized questions into MySQL as backup.
+ */
+function backup_questions_to_mysql(array $questions): bool
+{
+    $pdo = get_pdo_connection();
+    if (!$pdo || empty($questions)) {
+        return false;
+    }
+
+    try {
+        $pdo->beginTransaction();
+        $sql = 'INSERT INTO questions
+                    (id, topic, q_type, prompt, options_json, correct_answer, case_sensitive, rationale)
+                VALUES
+                    (:id, :topic, :q_type, :prompt, :options_json, :correct_answer, :case_sensitive, :rationale)
+                ON DUPLICATE KEY UPDATE
+                    topic = VALUES(topic),
+                    q_type = VALUES(q_type),
+                    prompt = VALUES(prompt),
+                    options_json = VALUES(options_json),
+                    correct_answer = VALUES(correct_answer),
+                    case_sensitive = VALUES(case_sensitive),
+                    rationale = VALUES(rationale)';
+
+        $stmt = $pdo->prepare($sql);
+
+        foreach ($questions as $rawQ) {
+            $q = normalize_question_record($rawQ);
+            $isMcq = $q['type'] === 'mcq';
+            $optionsJson = $isMcq ? json_encode($q['options'], JSON_UNESCAPED_UNICODE) : null;
+            $correctAnswer = $isMcq
+                ? (string) ($q['options'][$q['answerIndex']] ?? '')
+                : (string) ($q['answer'] ?? '');
+            $caseSensitive = $isMcq ? 0 : (!empty($q['caseSensitive']) ? 1 : 0);
+
+            $stmt->execute([
+                ':id'             => $q['id'],
+                ':topic'          => $q['topic'],
+                ':q_type'         => $q['type'],
+                ':prompt'         => $q['prompt'],
+                ':options_json'   => $optionsJson,
+                ':correct_answer' => $correctAnswer,
+                ':case_sensitive' => $caseSensitive,
+                ':rationale'      => $q['rationale'],
+            ]);
+        }
+
+        $pdo->commit();
+        return true;
+    } catch (PDOException $e) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        return false;
+    }
+}
+
+/**
+ * Load questions: JSON primary -> MySQL fallback -> starter seed fallback.
+ */
+function load_questions_with_fallback(array $seedQuestions): array
+{
+    $jsonRows = read_json_store('questions.json');
+    if (is_array($jsonRows) && !empty($jsonRows)) {
+        $normalized = array_map('normalize_question_record', $jsonRows);
+        backup_questions_to_mysql($normalized);
+        return $normalized;
+    }
+
+    // JSON missing or malformed: try MySQL backup
+    $pdo = get_pdo_connection();
+    if ($pdo) {
+        try {
+            $stmt = $pdo->query('SELECT id, topic, q_type, prompt, options_json, correct_answer, case_sensitive, rationale FROM questions ORDER BY id ASC');
+            $dbRows = $stmt ? $stmt->fetchAll() : [];
+            if (!empty($dbRows)) {
+                $normalized = array_map('normalize_question_record', $dbRows);
+                write_json_store('questions.json', $normalized);
+                return $normalized;
+            }
+        } catch (PDOException $e) {
+            // Fall through to starter seed
+        }
+    }
+
+    // Last resort: use built-in starter questions and heal JSON + MySQL
+    $normalizedSeed = array_map('normalize_question_record', $seedQuestions);
+    write_json_store('questions.json', $normalizedSeed);
+    backup_questions_to_mysql($normalizedSeed);
+
+    return $normalizedSeed;
+}
+
+/**
+ * Load user preferences: JSON primary -> MySQL fallback -> default.
+ */
+function load_preferences_with_fallback(array $defaults): array
+{
+    $merged = $defaults;
+    $jsonPrefs = read_json_store('preferences.json');
+
+    if (is_array($jsonPrefs) && array_key_exists('confirmIdentification', $jsonPrefs)) {
+        $merged['confirmIdentification'] = filter_var(
+            $jsonPrefs['confirmIdentification'],
+            FILTER_VALIDATE_BOOLEAN
+        );
+        save_preferences_to_mysql($merged);
+        return $merged;
+    }
+
+    // JSON missing or corrupted: check MySQL backup
+    $pdo = get_pdo_connection();
+    if ($pdo) {
+        try {
+            $stmt = $pdo->prepare('SELECT confirm_identification FROM user_preferences WHERE pref_key = :pref_key LIMIT 1');
+            $stmt->execute([':pref_key' => 'default']);
+            $row = $stmt->fetch();
+            if ($row !== false) {
+                $merged['confirmIdentification'] = !empty($row['confirm_identification']);
+                write_json_store('preferences.json', $merged);
+                return $merged;
+            }
+        } catch (PDOException $e) {
+            // Fall through to defaults
+        }
+    }
+
+    write_json_store('preferences.json', $merged);
+    save_preferences_to_mysql($merged);
+
+    return $merged;
+}
+
+function save_preferences_to_mysql(array $preferences): bool
+{
+    $pdo = get_pdo_connection();
+    if (!$pdo) {
+        return false;
+    }
+
+    $confirmId = !empty($preferences['confirmIdentification']) ? 1 : 0;
+
+    try {
+        $sql = 'INSERT INTO user_preferences (pref_key, confirm_identification)
+                VALUES (:pref_key, :confirm_identification)
+                ON DUPLICATE KEY UPDATE confirm_identification = VALUES(confirm_identification)';
+        $stmt = $pdo->prepare($sql);
+        return $stmt->execute([
+            ':pref_key'              => 'default',
+            ':confirm_identification' => $confirmId,
+        ]);
+    } catch (PDOException $e) {
+        return false;
+    }
+}
+
+/**
+ * Save preferences to JSON first, then mirror to PDO MySQL.
+ */
+function save_preferences_with_fallback(array $preferences): array
+{
+    $clean = [
+        'confirmIdentification' => !empty($preferences['confirmIdentification']),
+    ];
+
+    $jsonOk = write_json_store('preferences.json', $clean);
+    $dbOk   = save_preferences_to_mysql($clean);
+
+    if (!$jsonOk && !$dbOk) {
+        throw new RuntimeException('Failed to save preferences to both JSON and MySQL.');
+    }
+
+    return $clean;
+}
+
+/**
+ * Record a completed run to runs.json first, then mirror to MySQL quiz_runs.
+ */
+function record_run_with_fallback(array $runRecord): bool
+{
+    $runs = read_json_store('runs.json');
+    if (!is_array($runs)) {
+        $runs = [];
+    }
+
+    $recordWithTime = $runRecord;
+    if (empty($recordWithTime['recordedAt'])) {
+        $recordWithTime['recordedAt'] = date('c');
+    }
+
+    $runs[] = $recordWithTime;
+    $jsonOk = write_json_store('runs.json', $runs);
+
+    $dbOk = false;
+    $pdo = get_pdo_connection();
+    if ($pdo) {
+        try {
+            $sql = 'INSERT INTO quiz_runs
+                        (mode, topic, score, total_items, seconds_elapsed, missed_json)
+                    VALUES
+                        (:mode, :topic, :score, :total_items, :seconds_elapsed, :missed_json)';
+            $stmt = $pdo->prepare($sql);
+            $dbOk = $stmt->execute([
+                ':mode'            => ($recordWithTime['mode'] ?? 'practice') === 'exam' ? 'exam' : 'practice',
+                ':topic'           => (string) ($recordWithTime['topic'] ?? 'all'),
+                ':score'           => (int) ($recordWithTime['score'] ?? 0),
+                ':total_items'     => (int) ($recordWithTime['total'] ?? 0),
+                ':seconds_elapsed' => (int) ($recordWithTime['secondsElapsed'] ?? 0),
+                ':missed_json'     => json_encode($recordWithTime['missed'] ?? [], JSON_UNESCAPED_UNICODE),
+            ]);
+        } catch (PDOException $e) {
+            $dbOk = false;
+        }
+    }
+
+    return $jsonOk || $dbOk;
+}

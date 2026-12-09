@@ -1,0 +1,34 @@
+[
+  {
+    "id": 1,
+    "topic": "Professional Ethics",
+    "type": "mcq",
+    "prompt": "A lead systems architect independently selects a fault-tolerant storage design for a client's financial ledger while withholding sensitive client details from casual conversation with colleagues. How do these two actions map onto the two senses of 'discretion' in professional ethics?",
+    "options": [
+      "Autonomous choice paired with confidential conduct",
+      "Strict regulatory compliance paired with public disclosure",
+      "Managerial delegation paired with algorithmic transparency",
+      "Employer loyalty paired with open-source licensing"
+    ],
+    "answerIndex": 0,
+    "rationale": "Discretion in professional ethics carries two meanings: exercising independent, sound professional judgment in technical choices and maintaining confidentiality regarding sensitive client information."
+  },
+  {
+    "id": 2,
+    "topic": "The Future of Globalization",
+    "type": "identification",
+    "prompt": "Identify the Philippine statute (abbreviated law number) breached when a personal information controller collects excessive biometric data for a simple raffle and retains it indefinitely without a stated purpose.",
+    "answer": "RA 10173",
+    "caseSensitive": true,
+    "rationale": "Republic Act No. 10173 (Data Privacy Act of 2012) requires transparency, legitimate purpose, and proportionality—forbidding excessive collection and indefinite retention."
+  },
+  {
+    "id": 3,
+    "topic": "The Future of Globalization",
+    "type": "identification",
+    "prompt": "Identify the information disorder category where genuine, unedited private information (such as a home address or medical record) is leaked specifically to inflict harm or harassment.",
+    "answer": "Malinformation",
+    "caseSensitive": false,
+    "rationale": "Malinformation involves sharing genuine information with the intent to cause harm, distinguishing it from misinformation (unintentional falsehood) and disinformation (deliberate fabrication)."
+  }
+]
