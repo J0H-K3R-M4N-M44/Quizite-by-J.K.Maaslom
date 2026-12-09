@@ -1,55 +1,20 @@
 document.addEventListener("DOMContentLoaded", () => {
-  // Starter sample items so you can test the UI immediately in XAMPP
-  // before we wire up the full 50-item PHP bank in api/start.php & api/grade.php
-  const SAMPLE_QUESTIONS = [
-    {
-      id: 1,
-      topic: "Professional Ethics",
-      type: "mcq",
-      prompt:
-        "A lead systems architect independently selects a fault-tolerant storage design for a client's financial ledger while withholding sensitive client details from casual conversation with colleagues. How do these two actions map onto the two senses of 'discretion' in professional ethics?",
-      options: [
-        "Autonomous choice paired with confidential conduct",
-        "Strict regulatory compliance paired with public disclosure",
-        "Managerial delegation paired with algorithmic transparency",
-        "Employer loyalty paired with open-source licensing"
-      ],
-      answerIndex: 0,
-      rationale:
-        "Discretion in professional ethics carries two meanings: exercising independent, sound professional judgment in technical choices and maintaining confidentiality regarding sensitive client information."
-    },
-    {
-      id: 2,
-      topic: "The Future of Globalization",
-      type: "identification",
-      prompt:
-        "Identify the Philippine statute (abbreviated law number) breached when a personal information controller collects excessive biometric data for a simple raffle and retains it indefinitely without a stated purpose.",
-      answer: "RA 10173",
-      caseSensitive: true,
-      rationale:
-        "Republic Act No. 10173 (Data Privacy Act of 2012) requires transparency, legitimate purpose, and proportionality—forbidding excessive collection and indefinite retention."
-    },
-    {
-      id: 3,
-      topic: "The Future of Globalization",
-      type: "identification",
-      prompt:
-        "Identify the information disorder category where genuine, unedited private information (such as a home address or medical record) is leaked specifically to inflict harm or harassment.",
-      answer: "Malinformation",
-      caseSensitive: false,
-      rationale:
-        "Malinformation involves sharing genuine information with the intent to cause harm, distinguishing it from misinformation (unintentional falsehood) and disinformation (deliberate fabrication)."
-    }
-  ];
+  const API = {
+    start: "api/start.php",
+    grade: "api/grade.php",
+    preferences: "api/preferences.php"
+  };
 
-  // App State
+  // Client UI state synced with PHP session endpoints
   const state = {
     mode: "practice",
     questions: [],
     currentIndex: 0,
     score: 0,
+    total: 0,
     selectedOptionIndex: null,
     isAnswered: false,
+    isSubmitting: false,
     awaitingIdConfirmation: false,
     confirmIdentification: true,
     missed: [],
@@ -125,10 +90,65 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // Preferences Toggle
-  confirmIdToggle.addEventListener("change", () => {
-    state.confirmIdentification = confirmIdToggle.checked;
-    // Hook for api/preferences.php
+  // Helper for JSON requests to PHP endpoints
+  async function postJson(url, payload) {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json"
+      },
+      body: JSON.stringify(payload)
+    });
+
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data || data.ok === false) {
+      const message = data && data.error ? data.error : `Request failed (${response.status})`;
+      throw new Error(message);
+    }
+    return data;
+  }
+
+  async function loadPreferences() {
+    try {
+      const response = await fetch(API.preferences, {
+        method: "GET",
+        headers: { Accept: "application/json" }
+      });
+      const data = await response.json().catch(() => null);
+      if (response.ok && data && data.ok && data.preferences) {
+        const enabled = Boolean(data.preferences.confirmIdentification);
+        state.confirmIdentification = enabled;
+        confirmIdToggle.checked = enabled;
+      }
+    } catch {
+      // Keep default toggle state if offline or before first API hit
+    }
+  }
+
+  // Save Preference to api/preferences.php
+  confirmIdToggle.addEventListener("change", async () => {
+    const previousValue = state.confirmIdentification;
+    const nextValue = confirmIdToggle.checked;
+    state.confirmIdentification = nextValue;
+    confirmIdToggle.disabled = true;
+
+    try {
+      const data = await postJson(API.preferences, {
+        confirmIdentification: nextValue
+      });
+      if (data.preferences && typeof data.preferences.confirmIdentification !== "undefined") {
+        state.confirmIdentification = Boolean(data.preferences.confirmIdentification);
+        confirmIdToggle.checked = state.confirmIdentification;
+      }
+    } catch (error) {
+      // Revert UI state if saving to session fails
+      state.confirmIdentification = previousValue;
+      confirmIdToggle.checked = previousValue;
+      alert(`Could not save preference: ${error.message}`);
+    } finally {
+      confirmIdToggle.disabled = false;
+    }
   });
 
   // Timer Helpers
@@ -155,35 +175,51 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  // Start Game Run
+  // Start Game Run via api/start.php
   document.querySelectorAll("[data-start-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       startGame(btn.dataset.startMode);
     });
   });
 
-  function startGame(mode) {
+  async function startGame(mode) {
     const selectedTopic = topicSelect.value;
-    const filtered =
-      selectedTopic === "all"
-        ? [...SAMPLE_QUESTIONS]
-        : SAMPLE_QUESTIONS.filter((q) => q.topic === selectedTopic);
 
-    state.mode = mode;
-    state.questions = filtered;
-    state.currentIndex = 0;
-    state.score = 0;
-    state.missed = [];
+    try {
+      const data = await postJson(API.start, {
+        mode,
+        topic: selectedTopic
+      });
 
-    statMode.textContent = `Mode: ${mode === "exam" ? "Exam Sim" : "Practice"}`;
-    updateTopStats();
-    startTimer();
-    switchView("stage");
-    renderQuestion();
+      if (!Array.isArray(data.questions) || data.questions.length === 0) {
+        throw new Error("No questions returned for this run.");
+      }
+
+      if (data.preferences && typeof data.preferences.confirmIdentification !== "undefined") {
+        state.confirmIdentification = Boolean(data.preferences.confirmIdentification);
+        confirmIdToggle.checked = state.confirmIdentification;
+      }
+
+      state.mode = data.mode || mode;
+      state.questions = data.questions;
+      state.currentIndex = 0;
+      state.score = Number(data.score || 0);
+      state.total = Number(data.total || data.questions.length);
+      state.missed = [];
+      state.isSubmitting = false;
+
+      statMode.textContent = `Mode: ${state.mode === "exam" ? "Exam Sim" : "Practice"}`;
+      updateTopStats();
+      startTimer();
+      switchView("stage");
+      renderQuestion();
+    } catch (error) {
+      alert(`Unable to start run: ${error.message}`);
+    }
   }
 
   function updateTopStats() {
-    const total = state.questions.length;
+    const total = state.total || state.questions.length;
     const current = total > 0 ? Math.min(state.currentIndex + 1, total) : 0;
     statProgress.textContent = `Item ${current} / ${total}`;
     statScore.textContent = `Score: ${state.score}`;
@@ -196,6 +232,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     state.selectedOptionIndex = null;
     state.isAnswered = false;
+    state.isSubmitting = false;
     state.awaitingIdConfirmation = false;
 
     qTopic.textContent = q.topic;
@@ -206,6 +243,7 @@ document.addEventListener("DOMContentLoaded", () => {
     feedbackDrawer.classList.add("is-hidden");
     feedbackDrawer.classList.remove("is-wrong");
     submitAnswerBtn.classList.remove("is-hidden");
+    submitAnswerBtn.disabled = false;
 
     if (q.type === "mcq") {
       optionsContainer.classList.remove("is-hidden");
@@ -214,7 +252,7 @@ document.addEventListener("DOMContentLoaded", () => {
       optionButtons.forEach((btn, idx) => {
         btn.classList.remove("is-selected", "is-correct", "is-incorrect");
         btn.disabled = false;
-        btn.querySelector(".option-text").textContent = q.options[idx] || "";
+        btn.querySelector(".option-text").textContent = (q.options && q.options[idx]) || "";
       });
     } else {
       optionsContainer.classList.add("is-hidden");
@@ -232,7 +270,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Select Option Card
   function selectOption(index) {
-    if (state.isAnswered) return;
+    if (state.isAnswered || state.isSubmitting) return;
     state.selectedOptionIndex = index;
     optionButtons.forEach((btn, idx) => {
       btn.classList.toggle("is-selected", idx === index);
@@ -245,23 +283,20 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  // Normalize Identification Text
-  function normalizeText(value, caseSensitive) {
-    const cleaned = value.trim().replace(/\s+/g, " ");
-    return caseSensitive ? cleaned : cleaned.toLowerCase();
-  }
-
   // Form Submission
   answerForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    if (state.isAnswered) return;
+    if (state.isAnswered || state.isSubmitting) return;
 
     const q = state.questions[state.currentIndex];
     if (!q) return;
 
     if (q.type === "mcq") {
       if (state.selectedOptionIndex === null) return;
-      gradeCurrentQuestion();
+      submitGradeRequest({
+        questionId: q.id,
+        selectedIndex: state.selectedOptionIndex
+      });
     } else {
       const rawValue = identificationInput.value.trim();
       if (!rawValue) {
@@ -277,14 +312,27 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
 
-      gradeCurrentQuestion();
+      submitGradeRequest({
+        questionId: q.id,
+        answerText: rawValue
+      });
     }
   });
 
   confirmYesBtn.addEventListener("click", () => {
-    if (!state.isAnswered) {
-      gradeCurrentQuestion();
+    const q = state.questions[state.currentIndex];
+    if (!q || state.isAnswered || state.isSubmitting) return;
+
+    const rawValue = identificationInput.value.trim();
+    if (!rawValue) {
+      identificationInput.focus();
+      return;
     }
+
+    submitGradeRequest({
+      questionId: q.id,
+      answerText: rawValue
+    });
   });
 
   confirmEditBtn.addEventListener("click", () => {
@@ -293,58 +341,70 @@ document.addEventListener("DOMContentLoaded", () => {
     identificationInput.focus();
   });
 
-  function gradeCurrentQuestion() {
+  // Grade Answer via api/grade.php
+  async function submitGradeRequest(payload) {
     const q = state.questions[state.currentIndex];
-    state.isAnswered = true;
+    if (!q) return;
+
+    state.isSubmitting = true;
     state.awaitingIdConfirmation = false;
     confirmBanner.classList.add("is-hidden");
-    submitAnswerBtn.classList.add("is-hidden");
+    submitAnswerBtn.disabled = true;
 
-    let isCorrect = false;
-    let userAnswerLabel = "";
-    let correctAnswerLabel = "";
+    try {
+      const result = await postJson(API.grade, payload);
 
-    if (q.type === "mcq") {
-      isCorrect = state.selectedOptionIndex === q.answerIndex;
-      userAnswerLabel = q.options[state.selectedOptionIndex];
-      correctAnswerLabel = q.options[q.answerIndex];
+      state.isAnswered = true;
+      state.score = Number(result.score ?? state.score);
+      if (typeof result.total !== "undefined") {
+        state.total = Number(result.total);
+      }
 
-      optionButtons.forEach((btn, idx) => {
-        btn.disabled = true;
-        if (idx === q.answerIndex) btn.classList.add("is-correct");
-        if (idx === state.selectedOptionIndex && !isCorrect) {
-          btn.classList.add("is-incorrect");
-        }
-      });
-    } else {
-      const userRaw = identificationInput.value;
-      identificationInput.disabled = true;
-      userAnswerLabel = userRaw.trim();
-      correctAnswerLabel = q.answer;
-      isCorrect =
-        normalizeText(userRaw, q.caseSensitive) ===
-        normalizeText(q.answer, q.caseSensitive);
+      submitAnswerBtn.classList.add("is-hidden");
+
+      const isCorrect = Boolean(result.isCorrect);
+      const userAnswerLabel = result.userAnswer || "";
+      const correctAnswerLabel = result.correctAnswer || "";
+
+      if (q.type === "mcq") {
+        optionButtons.forEach((btn, idx) => {
+          btn.disabled = true;
+          const optionText = btn.querySelector(".option-text").textContent;
+          if (optionText === correctAnswerLabel) {
+            btn.classList.add("is-correct");
+          }
+          if (idx === state.selectedOptionIndex && !isCorrect) {
+            btn.classList.add("is-incorrect");
+          }
+        });
+      } else {
+        identificationInput.disabled = true;
+      }
+
+      if (isCorrect) {
+        feedbackStatus.textContent = "✓ Correct!";
+        feedbackDrawer.classList.remove("is-wrong");
+      } else {
+        feedbackStatus.textContent = "✕ Incorrect";
+        feedbackDrawer.classList.add("is-wrong");
+        state.missed.push({
+          prompt: q.prompt,
+          userAnswer: userAnswerLabel,
+          correctAnswer: correctAnswerLabel
+        });
+      }
+
+      feedbackCorrectAnswer.textContent = `Answer: ${correctAnswerLabel}`;
+      feedbackRationale.textContent = result.rationale || "";
+      feedbackDrawer.classList.remove("is-hidden");
+      updateTopStats();
+      nextQuestionBtn.focus();
+    } catch (error) {
+      alert(`Grading error: ${error.message}`);
+      submitAnswerBtn.disabled = false;
+    } finally {
+      state.isSubmitting = false;
     }
-
-    if (isCorrect) {
-      state.score += 1;
-      feedbackStatus.textContent = "✓ Correct!";
-      feedbackDrawer.classList.remove("is-wrong");
-    } else {
-      feedbackStatus.textContent = "✕ Incorrect";
-      feedbackDrawer.classList.add("is-wrong");
-      state.missed.push({
-        prompt: q.prompt,
-        userAnswer: userAnswerLabel,
-        correctAnswer: correctAnswerLabel
-      });
-    }
-
-    feedbackCorrectAnswer.textContent = `Answer: ${correctAnswerLabel}`;
-    feedbackRationale.textContent = q.rationale;
-    feedbackDrawer.classList.remove("is-hidden");
-    updateTopStats();
-    nextQuestionBtn.focus();
   }
 
   // Next Question / Finish
@@ -359,7 +419,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function finishRun() {
     stopTimer();
-    const total = state.questions.length;
+    const total = state.total || state.questions.length;
     const pct = total > 0 ? Math.round((state.score / total) * 100) : 0;
 
     document.getElementById("sum-score").textContent = `${state.score} / ${total}`;
@@ -412,15 +472,21 @@ document.addEventListener("DOMContentLoaded", () => {
     // Ignore option shortcuts while typing in the identification input
     if (document.activeElement === identificationInput) return;
 
-    if (q.type === "mcq" && !state.isAnswered) {
+    if (q.type === "mcq" && !state.isAnswered && !state.isSubmitting) {
       const key = event.key.toLowerCase();
       if (Object.prototype.hasOwnProperty.call(KEY_TO_INDEX, key)) {
         event.preventDefault();
         selectOption(KEY_TO_INDEX[key]);
       } else if (event.key === "Enter" && state.selectedOptionIndex !== null) {
         event.preventDefault();
-        gradeCurrentQuestion();
+        submitGradeRequest({
+          questionId: q.id,
+          selectedIndex: state.selectedOptionIndex
+        });
       }
     }
   });
+
+  // Sync saved session preference on initial page load
+  loadPreferences();
 });
