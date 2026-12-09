@@ -346,3 +346,53 @@ function record_run_with_fallback(array $runRecord): bool
 
     return $jsonOk || $dbOk;
 }
+
+/**
+ * Read saved past runs from runs.json first, falling back to MySQL quiz_runs.
+ */
+function load_past_runs_records(): array
+{
+    $jsonRuns = read_json_store('runs.json');
+    if (is_array($jsonRuns)) {
+        return array_values($jsonRuns);
+    }
+
+    $pdo = get_pdo_connection();
+    if ($pdo) {
+        try {
+            $stmt = $pdo->query(
+                'SELECT mode, topic, score, total_items, seconds_elapsed, missed_json, created_at
+                 FROM quiz_runs
+                 ORDER BY id ASC'
+            );
+            $rows = $stmt ? $stmt->fetchAll() : [];
+            $runs = [];
+
+            foreach ($rows as $row) {
+                $missed = [];
+                if (!empty($row['missed_json'])) {
+                    $decodedMissed = json_decode((string) $row['missed_json'], true);
+                    if (is_array($decodedMissed)) {
+                        $missed = $decodedMissed;
+                    }
+                }
+
+                $runs[] = [
+                    'mode'           => (string) ($row['mode'] ?? 'practice'),
+                    'topic'          => (string) ($row['topic'] ?? 'all'),
+                    'score'          => (int) ($row['score'] ?? 0),
+                    'total'          => (int) ($row['total_items'] ?? 0),
+                    'secondsElapsed' => (int) ($row['seconds_elapsed'] ?? 0),
+                    'missed'         => $missed,
+                    'recordedAt'     => (string) ($row['created_at'] ?? ''),
+                ];
+            }
+
+            return $runs;
+        } catch (PDOException $e) {
+            return [];
+        }
+    }
+
+    return [];
+}

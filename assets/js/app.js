@@ -6,6 +6,10 @@ document.addEventListener("DOMContentLoaded", () => {
     finish: "api/finish.php"
   };
 
+  // Exam Sim allows 60s per question; warns at <= 15s and auto-submits at 0s
+  const SECONDS_PER_EXAM_QUESTION = 60;
+  const EXAM_WARNING_THRESHOLD_SEC = 15;
+
   const state = {
     mode: "practice",
     topic: "all",
@@ -20,7 +24,10 @@ document.addEventListener("DOMContentLoaded", () => {
     confirmIdentification: true,
     missed: [],
     secondsElapsed: 0,
-    timerId: null
+    remainingSeconds: 0,
+    timerId: null,
+    isAutoSubmitting: false,
+    pastRuns: []
   };
 
   const appShell = document.getElementById("app-shell");
@@ -40,6 +47,8 @@ document.addEventListener("DOMContentLoaded", () => {
   const statProgress = document.getElementById("stat-progress");
   const statScore = document.getElementById("stat-score");
   const statTimer = document.getElementById("stat-timer");
+  const timerBanner = document.getElementById("timer-banner");
+  const timerBannerText = document.getElementById("timer-banner-text");
 
   const qTopic = document.getElementById("q-topic");
   const qType = document.getElementById("q-type");
@@ -66,6 +75,8 @@ document.addEventListener("DOMContentLoaded", () => {
   const historyList = document.getElementById("history-list");
   const historyStatusNote = document.getElementById("history-status-note");
   const refreshHistoryBtn = document.getElementById("refresh-history-btn");
+  const exportJsonBtn = document.getElementById("export-json-btn");
+  const exportCsvBtn = document.getElementById("export-csv-btn");
   const viewHistoryBtn = document.getElementById("view-history-btn");
 
   function setDrawerOpen(isOpen) {
@@ -157,8 +168,9 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   function formatTime(totalSeconds) {
-    const mins = String(Math.floor(totalSeconds / 60)).padStart(2, "0");
-    const secs = String(totalSeconds % 60).padStart(2, "0");
+    const safe = Math.max(0, Number(totalSeconds || 0));
+    const mins = String(Math.floor(safe / 60)).padStart(2, "0");
+    const secs = String(safe % 60).padStart(2, "0");
     return `${mins}:${secs}`;
   }
 
@@ -174,14 +186,68 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  function startTimer() {
-    stopTimer();
-    state.secondsElapsed = 0;
-    statTimer.textContent = "00:00";
-    state.timerId = setInterval(() => {
-      state.secondsElapsed += 1;
+  function resetTimerStyles() {
+    statTimer.classList.remove("is-warning", "is-critical");
+    timerBanner.classList.add("is-hidden");
+    timerBanner.classList.remove("is-critical");
+  }
+
+  function updateExamTimerVisuals() {
+    if (state.mode !== "exam") {
       statTimer.textContent = formatTime(state.secondsElapsed);
-    }, 1000);
+      resetTimerStyles();
+      return;
+    }
+
+    statTimer.textContent = `Left ${formatTime(state.remainingSeconds)}`;
+
+    if (state.remainingSeconds <= 5) {
+      statTimer.classList.remove("is-warning");
+      statTimer.classList.add("is-critical");
+      timerBanner.classList.remove("is-hidden");
+      timerBanner.classList.add("is-critical");
+      timerBannerText.textContent = `Final seconds: ${state.remainingSeconds}s remaining before auto-submit!`;
+    } else if (state.remainingSeconds <= EXAM_WARNING_THRESHOLD_SEC) {
+      statTimer.classList.remove("is-critical");
+      statTimer.classList.add("is-warning");
+      timerBanner.classList.remove("is-hidden");
+      timerBanner.classList.remove("is-critical");
+      timerBannerText.textContent = `Time warning: ${state.remainingSeconds}s remaining in Exam Simulation.`;
+    } else {
+      resetTimerStyles();
+    }
+  }
+
+  function startTimer(questionCount) {
+    stopTimer();
+    resetTimerStyles();
+    state.secondsElapsed = 0;
+    state.isAutoSubmitting = false;
+
+    if (state.mode === "exam") {
+      state.remainingSeconds = Math.max(30, questionCount * SECONDS_PER_EXAM_QUESTION);
+      updateExamTimerVisuals();
+
+      state.timerId = setInterval(() => {
+        state.secondsElapsed += 1;
+        state.remainingSeconds = Math.max(0, state.remainingSeconds - 1);
+        updateExamTimerVisuals();
+
+        if (state.remainingSeconds <= 0 && !state.isAutoSubmitting) {
+          state.isAutoSubmitting = true;
+          stopTimer();
+          finishRun({ autoSubmitted: true });
+        }
+      }, 1000);
+    } else {
+      state.remainingSeconds = 0;
+      statTimer.textContent = "00:00";
+
+      state.timerId = setInterval(() => {
+        state.secondsElapsed += 1;
+        statTimer.textContent = formatTime(state.secondsElapsed);
+      }, 1000);
+    }
   }
 
   function stopTimer() {
@@ -224,9 +290,11 @@ document.addEventListener("DOMContentLoaded", () => {
       state.missed = [];
       state.isSubmitting = false;
 
-      statMode.textContent = `Mode: ${state.mode === "exam" ? "Exam Sim" : "Practice"}`;
+      const modeText = state.mode === "exam" ? "Exam Sim" : "Practice";
+      statMode.textContent =
+        state.topic === "missed" ? `Mode: ${modeText} (Missed)` : `Mode: ${modeText}`;
       updateTopStats();
-      startTimer();
+      startTimer(state.total);
       switchView("stage");
       renderQuestion();
     } catch (error) {
@@ -400,6 +468,7 @@ document.addEventListener("DOMContentLoaded", () => {
         feedbackStatus.textContent = "✕ Incorrect";
         feedbackDrawer.classList.add("is-wrong");
         state.missed.push({
+          questionId: q.id,
           prompt: q.prompt,
           userAnswer: userAnswerLabel,
           correctAnswer: correctAnswerLabel
@@ -424,12 +493,14 @@ document.addEventListener("DOMContentLoaded", () => {
       state.currentIndex += 1;
       renderQuestion();
     } else {
-      finishRun();
+      finishRun({ autoSubmitted: false });
     }
   });
 
-  async function finishRun() {
+  async function finishRun(options = {}) {
     stopTimer();
+    resetTimerStyles();
+
     const total = state.total || state.questions.length;
     const score = state.score;
     const pct = total > 0 ? Math.round((score / total) * 100) : 0;
@@ -453,6 +524,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
     switchView("summary");
 
+    if (options.autoSubmitted) {
+      alert("Time is up! Your Exam Simulation run was automatically submitted and saved.");
+    }
+
     try {
       const response = await postJson(API.finish, {
         mode: state.mode,
@@ -464,6 +539,7 @@ document.addEventListener("DOMContentLoaded", () => {
       });
 
       if (Array.isArray(response.runs)) {
+        state.pastRuns = response.runs;
         renderHistoryList(response.runs);
       }
     } catch {
@@ -488,7 +564,12 @@ document.addEventListener("DOMContentLoaded", () => {
           ? Math.round((score / total) * 100)
           : 0;
       const modeLabel = run.mode === "exam" ? "Exam Sim" : "Practice";
-      const topicLabel = run.topic && run.topic !== "all" ? run.topic : "All Topics";
+      const topicLabel =
+        run.topic === "missed"
+          ? "Missed Items Only"
+          : run.topic && run.topic !== "all"
+            ? run.topic
+            : "All Topics";
       const timeLabel = formatTime(Number(run.secondsElapsed || 0));
       const dateLabel = formatDateLabel(run.recordedAt);
       const missedItems = Array.isArray(run.missed) ? run.missed : [];
@@ -536,12 +617,73 @@ document.addEventListener("DOMContentLoaded", () => {
         throw new Error((data && data.error) || "Could not load past runs.");
       }
 
-      renderHistoryList(data.runs || []);
+      state.pastRuns = Array.isArray(data.runs) ? data.runs : [];
+      renderHistoryList(state.pastRuns);
       historyStatusNote.textContent = "Showing runs stored in JSON primary store with MySQL backup.";
     } catch (error) {
       historyStatusNote.textContent = `Could not load history: ${error.message}`;
     }
   }
+
+  function triggerDownload(filename, mimeType, content) {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function escapeCsvCell(value) {
+    const str = String(value ?? "");
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+
+  exportJsonBtn.addEventListener("click", () => {
+    const payload = JSON.stringify(state.pastRuns, null, 2);
+    triggerDownload("sp301-past-runs.json", "application/json;charset=utf-8", payload);
+  });
+
+  exportCsvBtn.addEventListener("click", () => {
+    const headers = [
+      "recordedAt",
+      "mode",
+      "topic",
+      "score",
+      "total",
+      "accuracyPct",
+      "secondsElapsed",
+      "missedCount"
+    ];
+
+    const rows = state.pastRuns.map((run) => {
+      const total = Number(run.total || 0);
+      const score = Number(run.score || 0);
+      const pct = typeof run.accuracy === "number"
+        ? run.accuracy
+        : total > 0
+          ? Math.round((score / total) * 100)
+          : 0;
+      const missedCount = Array.isArray(run.missed) ? run.missed.length : 0;
+
+      return [
+        escapeCsvCell(run.recordedAt || ""),
+        escapeCsvCell(run.mode || "practice"),
+        escapeCsvCell(run.topic || "all"),
+        escapeCsvCell(score),
+        escapeCsvCell(total),
+        escapeCsvCell(pct),
+        escapeCsvCell(Number(run.secondsElapsed || 0)),
+        escapeCsvCell(missedCount)
+      ].join(",");
+    });
+
+    const csvText = [headers.join(","), ...rows].join("\n");
+    triggerDownload("sp301-past-runs.csv", "text/csv;charset=utf-8", csvText);
+  });
 
   refreshHistoryBtn.addEventListener("click", loadPastRuns);
 
@@ -555,6 +697,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   document.getElementById("back-hero-btn").addEventListener("click", () => {
     stopTimer();
+    resetTimerStyles();
     switchView("hero");
   });
 

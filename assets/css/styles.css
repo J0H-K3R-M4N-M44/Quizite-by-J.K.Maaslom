@@ -516,6 +516,12 @@ body {
   gap: 0.75rem;
 }
 
+@media (max-width: 640px) {
+  .option-shortcut {
+    display: none;
+  }
+}
+
 .history-top {
   display: flex;
   flex-wrap: wrap;
@@ -576,8 +582,37 @@ body {
   gap: 0.35rem;
 }
 
-@media (max-width: 640px) {
-  .option-shortcut {
-    display: none;
-  }
+.stat-pill.is-warning {
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #f59e0b;
+}
+
+.stat-pill.is-critical {
+  background: #fee2e2;
+  color: #991b1b;
+  border: 1px solid #ef4444;
+}
+
+.timer-warning {
+  margin-bottom: 0.9rem;
+  padding: 0.7rem 1rem;
+  border-radius: 10px;
+  background: #fffbeb;
+  border: 1px solid #f59e0b;
+  color: #92400e;
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.timer-warning.is-critical {
+  background: #fef2f2;
+  border-color: #ef4444;
+  color: #991b1b;
+}
+
+.history-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
 }

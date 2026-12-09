@@ -34,6 +34,7 @@ session_start();
             <option value="all">All Topics (Mixed)</option>
             <option value="Professional Ethics">Module 3: Professional Ethics</option>
             <option value="The Future of Globalization">Chapter 5: Future of Globalization</option>
+            <option value="missed">Missed Items Only (Practice)</option>
           </select>
         </label>
       </div>
@@ -94,12 +95,12 @@ session_start();
             <div class="mode-grid">
               <div class="mode-card">
                 <h3>Exam Simulation</h3>
-                <p>Timed run mirroring exam conditions with server-side grading and run history logging.</p>
+                <p>Countdown exam mode with low-time warning and auto-submit when time expires.</p>
                 <button type="button" class="btn btn-primary" data-start-mode="exam">Start Exam Simulation</button>
               </div>
               <div class="mode-card">
                 <h3>Practice &amp; Mastery</h3>
-                <p>Untimed study mode with immediate rationales after every question.</p>
+                <p>Untimed study mode with immediate rationales and missed-item review support.</p>
                 <button type="button" class="btn btn-secondary" data-start-mode="practice">Start Practice Run</button>
               </div>
             </div>
@@ -108,6 +109,10 @@ session_start();
 
         <!-- VIEW 2: QUESTION STAGE -->
         <section class="view-panel is-hidden" id="stage-view">
+          <div class="timer-warning is-hidden" id="timer-banner" role="status" aria-live="polite">
+            <span id="timer-banner-text">Time running low!</span>
+          </div>
+
           <article class="stage-card" id="question-stage">
             <div class="stage-meta">
               <span class="badge badge-topic" id="q-topic">Professional Ethics</span>
@@ -221,7 +226,11 @@ session_start();
                 <span class="eyebrow">Saved Attempts</span>
                 <h2>Past Runs History</h2>
               </div>
-              <button type="button" class="btn btn-secondary btn-sm" id="refresh-history-btn">Refresh</button>
+              <div class="history-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="export-json-btn">Export JSON</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="export-csv-btn">Export CSV</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="refresh-history-btn">Refresh</button>
+              </div>
             </div>
             <p class="helper-note" id="history-status-note">Loaded from JSON primary store with MySQL backup.</p>
             <div class="history-list" id="history-list">
