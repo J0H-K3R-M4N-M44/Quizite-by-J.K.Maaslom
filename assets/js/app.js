@@ -6,8 +6,7 @@ document.addEventListener("DOMContentLoaded", () => {
     finish: "api/finish.php"
   };
 
-  // Exam Sim allows 60s per question; warns at <= 15s and auto-submits at 0s
-  const SECONDS_PER_EXAM_QUESTION = 60;
+  const DEFAULT_EXAM_SECONDS_PER_QUESTION = 60;
   const EXAM_WARNING_THRESHOLD_SEC = 15;
 
   const state = {
@@ -22,6 +21,7 @@ document.addEventListener("DOMContentLoaded", () => {
     isSubmitting: false,
     awaitingIdConfirmation: false,
     confirmIdentification: true,
+    examSecondsPerQuestion: DEFAULT_EXAM_SECONDS_PER_QUESTION,
     missed: [],
     secondsElapsed: 0,
     remainingSeconds: 0,
@@ -34,6 +34,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const drawerToggleBtn = document.getElementById("drawer-toggle-btn");
   const drawerCloseBtn = document.getElementById("drawer-close-btn");
   const confirmIdToggle = document.getElementById("confirm-id-toggle");
+  const examPaceSelect = document.getElementById("exam-pace-select");
   const topicSelect = document.getElementById("topic-select");
 
   const views = {
@@ -75,6 +76,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const historyList = document.getElementById("history-list");
   const historyStatusNote = document.getElementById("history-status-note");
   const refreshHistoryBtn = document.getElementById("refresh-history-btn");
+  const clearHistoryBtn = document.getElementById("clear-history-btn");
   const exportJsonBtn = document.getElementById("export-json-btn");
   const exportCsvBtn = document.getElementById("export-csv-btn");
   const viewHistoryBtn = document.getElementById("view-history-btn");
@@ -127,6 +129,23 @@ document.addEventListener("DOMContentLoaded", () => {
     return data;
   }
 
+  function applyPreferencesToUi(prefs) {
+    if (!prefs || typeof prefs !== "object") return;
+
+    if (typeof prefs.confirmIdentification !== "undefined") {
+      state.confirmIdentification = Boolean(prefs.confirmIdentification);
+      confirmIdToggle.checked = state.confirmIdentification;
+    }
+
+    if (typeof prefs.examSecondsPerQuestion !== "undefined") {
+      const parsed = Number(prefs.examSecondsPerQuestion);
+      if (Number.isFinite(parsed) && parsed >= 15) {
+        state.examSecondsPerQuestion = parsed;
+        examPaceSelect.value = String(parsed);
+      }
+    }
+  }
+
   async function loadPreferences() {
     try {
       const response = await fetch(API.preferences, {
@@ -135,12 +154,10 @@ document.addEventListener("DOMContentLoaded", () => {
       });
       const data = await response.json().catch(() => null);
       if (response.ok && data && data.ok && data.preferences) {
-        const enabled = Boolean(data.preferences.confirmIdentification);
-        state.confirmIdentification = enabled;
-        confirmIdToggle.checked = enabled;
+        applyPreferencesToUi(data.preferences);
       }
     } catch {
-      // Keep default toggle state if offline or before first API hit
+      // Keep default preference controls if offline
     }
   }
 
@@ -154,9 +171,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const data = await postJson(API.preferences, {
         confirmIdentification: nextValue
       });
-      if (data.preferences && typeof data.preferences.confirmIdentification !== "undefined") {
-        state.confirmIdentification = Boolean(data.preferences.confirmIdentification);
-        confirmIdToggle.checked = state.confirmIdentification;
+      if (data.preferences) {
+        applyPreferencesToUi(data.preferences);
       }
     } catch (error) {
       state.confirmIdentification = previousValue;
@@ -164,6 +180,28 @@ document.addEventListener("DOMContentLoaded", () => {
       alert(`Could not save preference: ${error.message}`);
     } finally {
       confirmIdToggle.disabled = false;
+    }
+  });
+
+  examPaceSelect.addEventListener("change", async () => {
+    const previousValue = state.examSecondsPerQuestion;
+    const nextValue = Number(examPaceSelect.value) || DEFAULT_EXAM_SECONDS_PER_QUESTION;
+    state.examSecondsPerQuestion = nextValue;
+    examPaceSelect.disabled = true;
+
+    try {
+      const data = await postJson(API.preferences, {
+        examSecondsPerQuestion: nextValue
+      });
+      if (data.preferences) {
+        applyPreferencesToUi(data.preferences);
+      }
+    } catch (error) {
+      state.examSecondsPerQuestion = previousValue;
+      examPaceSelect.value = String(previousValue);
+      alert(`Could not save Exam Sim pace: ${error.message}`);
+    } finally {
+      examPaceSelect.disabled = false;
     }
   });
 
@@ -225,7 +263,8 @@ document.addEventListener("DOMContentLoaded", () => {
     state.isAutoSubmitting = false;
 
     if (state.mode === "exam") {
-      state.remainingSeconds = Math.max(30, questionCount * SECONDS_PER_EXAM_QUESTION);
+      const perQuestion = Number(state.examSecondsPerQuestion) || DEFAULT_EXAM_SECONDS_PER_QUESTION;
+      state.remainingSeconds = Math.max(15, questionCount * perQuestion);
       updateExamTimerVisuals();
 
       state.timerId = setInterval(() => {
@@ -276,9 +315,8 @@ document.addEventListener("DOMContentLoaded", () => {
         throw new Error("No questions returned for this run.");
       }
 
-      if (data.preferences && typeof data.preferences.confirmIdentification !== "undefined") {
-        state.confirmIdentification = Boolean(data.preferences.confirmIdentification);
-        confirmIdToggle.checked = state.confirmIdentification;
+      if (data.preferences) {
+        applyPreferencesToUi(data.preferences);
       }
 
       state.mode = data.mode || mode;
@@ -624,6 +662,32 @@ document.addEventListener("DOMContentLoaded", () => {
       historyStatusNote.textContent = `Could not load history: ${error.message}`;
     }
   }
+
+  clearHistoryBtn.addEventListener("click", async () => {
+    if (state.pastRuns.length === 0) {
+      historyStatusNote.textContent = "Past runs history is already empty.";
+      return;
+    }
+
+    const confirmed = window.confirm(
+      "Clear all saved past runs from both runs.json and MySQL? This cannot be undone."
+    );
+    if (!confirmed) return;
+
+    clearHistoryBtn.disabled = true;
+    historyStatusNote.textContent = "Clearing run history...";
+
+    try {
+      const data = await postJson(API.finish, { action: "clear" });
+      state.pastRuns = Array.isArray(data.runs) ? data.runs : [];
+      renderHistoryList(state.pastRuns);
+      historyStatusNote.textContent = "Past runs history cleared.";
+    } catch (error) {
+      historyStatusNote.textContent = `Could not clear history: ${error.message}`;
+    } finally {
+      clearHistoryBtn.disabled = false;
+    }
+  });
 
   function triggerDownload(filename, mimeType, content) {
     const blob = new Blob([content], { type: mimeType });

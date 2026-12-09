@@ -223,88 +223,6 @@ function load_questions_with_fallback(array $seedQuestions): array
 }
 
 /**
- * Load user preferences: JSON primary -> MySQL fallback -> default.
- */
-function load_preferences_with_fallback(array $defaults): array
-{
-    $merged = $defaults;
-    $jsonPrefs = read_json_store('preferences.json');
-
-    if (is_array($jsonPrefs) && array_key_exists('confirmIdentification', $jsonPrefs)) {
-        $merged['confirmIdentification'] = filter_var(
-            $jsonPrefs['confirmIdentification'],
-            FILTER_VALIDATE_BOOLEAN
-        );
-        save_preferences_to_mysql($merged);
-        return $merged;
-    }
-
-    // JSON missing or corrupted: check MySQL backup
-    $pdo = get_pdo_connection();
-    if ($pdo) {
-        try {
-            $stmt = $pdo->prepare('SELECT confirm_identification FROM user_preferences WHERE pref_key = :pref_key LIMIT 1');
-            $stmt->execute([':pref_key' => 'default']);
-            $row = $stmt->fetch();
-            if ($row !== false) {
-                $merged['confirmIdentification'] = !empty($row['confirm_identification']);
-                write_json_store('preferences.json', $merged);
-                return $merged;
-            }
-        } catch (PDOException $e) {
-            // Fall through to defaults
-        }
-    }
-
-    write_json_store('preferences.json', $merged);
-    save_preferences_to_mysql($merged);
-
-    return $merged;
-}
-
-function save_preferences_to_mysql(array $preferences): bool
-{
-    $pdo = get_pdo_connection();
-    if (!$pdo) {
-        return false;
-    }
-
-    $confirmId = !empty($preferences['confirmIdentification']) ? 1 : 0;
-
-    try {
-        $sql = 'INSERT INTO user_preferences (pref_key, confirm_identification)
-                VALUES (:pref_key, :confirm_identification)
-                ON DUPLICATE KEY UPDATE confirm_identification = VALUES(confirm_identification)';
-        $stmt = $pdo->prepare($sql);
-        return $stmt->execute([
-            ':pref_key'              => 'default',
-            ':confirm_identification' => $confirmId,
-        ]);
-    } catch (PDOException $e) {
-        return false;
-    }
-}
-
-/**
- * Save preferences to JSON first, then mirror to PDO MySQL.
- */
-function save_preferences_with_fallback(array $preferences): array
-{
-    $clean = [
-        'confirmIdentification' => !empty($preferences['confirmIdentification']),
-    ];
-
-    $jsonOk = write_json_store('preferences.json', $clean);
-    $dbOk   = save_preferences_to_mysql($clean);
-
-    if (!$jsonOk && !$dbOk) {
-        throw new RuntimeException('Failed to save preferences to both JSON and MySQL.');
-    }
-
-    return $clean;
-}
-
-/**
  * Record a completed run to runs.json first, then mirror to MySQL quiz_runs.
  */
 function record_run_with_fallback(array $runRecord): bool
@@ -395,4 +313,146 @@ function load_past_runs_records(): array
     }
 
     return [];
+}
+
+/**
+ * Clamp Exam Sim seconds per question to a safe range (15s to 300s).
+ */
+function normalize_exam_seconds_per_question($value): int
+{
+    $seconds = (int) $value;
+    if ($seconds < 15) {
+        return 15;
+    }
+    if ($seconds > 300) {
+        return 300;
+    }
+    return $seconds;
+}
+
+/**
+ * Load user preferences: JSON primary -> MySQL fallback -> default.
+ */
+function load_preferences_with_fallback(array $defaults): array
+{
+    $merged = [
+        'confirmIdentification'  => !empty($defaults['confirmIdentification']),
+        'examSecondsPerQuestion' => normalize_exam_seconds_per_question($defaults['examSecondsPerQuestion'] ?? 60),
+    ];
+
+    $jsonPrefs = read_json_store('preferences.json');
+    if (is_array($jsonPrefs)) {
+        if (array_key_exists('confirmIdentification', $jsonPrefs)) {
+            $merged['confirmIdentification'] = filter_var(
+                $jsonPrefs['confirmIdentification'],
+                FILTER_VALIDATE_BOOLEAN
+            );
+        }
+        if (array_key_exists('examSecondsPerQuestion', $jsonPrefs)) {
+            $merged['examSecondsPerQuestion'] = normalize_exam_seconds_per_question(
+                $jsonPrefs['examSecondsPerQuestion']
+            );
+        }
+
+        save_preferences_to_mysql($merged);
+        return $merged;
+    }
+
+    // JSON missing or corrupted: check MySQL backup
+    $pdo = get_pdo_connection();
+    if ($pdo) {
+        try {
+            $stmt = $pdo->prepare(
+                'SELECT confirm_identification, exam_seconds_per_question
+                 FROM user_preferences
+                 WHERE pref_key = :pref_key
+                 LIMIT 1'
+            );
+            $stmt->execute([':pref_key' => 'default']);
+            $row = $stmt->fetch();
+            if ($row !== false) {
+                $merged['confirmIdentification'] = !empty($row['confirm_identification']);
+                $merged['examSecondsPerQuestion'] = normalize_exam_seconds_per_question(
+                    $row['exam_seconds_per_question'] ?? 60
+                );
+                write_json_store('preferences.json', $merged);
+                return $merged;
+            }
+        } catch (PDOException $e) {
+            // Fall through to defaults
+        }
+    }
+
+    write_json_store('preferences.json', $merged);
+    save_preferences_to_mysql($merged);
+
+    return $merged;
+}
+
+function save_preferences_to_mysql(array $preferences): bool
+{
+    $pdo = get_pdo_connection();
+    if (!$pdo) {
+        return false;
+    }
+
+    $confirmId = !empty($preferences['confirmIdentification']) ? 1 : 0;
+    $secondsPerQuestion = normalize_exam_seconds_per_question($preferences['examSecondsPerQuestion'] ?? 60);
+
+    try {
+        $sql = 'INSERT INTO user_preferences (pref_key, confirm_identification, exam_seconds_per_question)
+                VALUES (:pref_key, :confirm_identification, :exam_seconds_per_question)
+                ON DUPLICATE KEY UPDATE
+                    confirm_identification = VALUES(confirm_identification),
+                    exam_seconds_per_question = VALUES(exam_seconds_per_question)';
+        $stmt = $pdo->prepare($sql);
+        return $stmt->execute([
+            ':pref_key'                  => 'default',
+            ':confirm_identification'    => $confirmId,
+            ':exam_seconds_per_question' => $secondsPerQuestion,
+        ]);
+    } catch (PDOException $e) {
+        return false;
+    }
+}
+
+/**
+ * Save preferences to JSON first, then mirror to PDO MySQL.
+ */
+function save_preferences_with_fallback(array $preferences): array
+{
+    $clean = [
+        'confirmIdentification'  => !empty($preferences['confirmIdentification']),
+        'examSecondsPerQuestion' => normalize_exam_seconds_per_question($preferences['examSecondsPerQuestion'] ?? 60),
+    ];
+
+    $jsonOk = write_json_store('preferences.json', $clean);
+    $dbOk   = save_preferences_to_mysql($clean);
+
+    if (!$jsonOk && !$dbOk) {
+        throw new RuntimeException('Failed to save preferences to both JSON and MySQL.');
+    }
+
+    return $clean;
+}
+
+/**
+ * Clear saved runs from both runs.json and MySQL quiz_runs.
+ */
+function clear_past_runs_with_fallback(): bool
+{
+    $jsonOk = write_json_store('runs.json', []);
+
+    $dbOk = false;
+    $pdo = get_pdo_connection();
+    if ($pdo) {
+        try {
+            $pdo->exec('DELETE FROM quiz_runs');
+            $dbOk = true;
+        } catch (PDOException $e) {
+            $dbOk = false;
+        }
+    }
+
+    return $jsonOk || $dbOk;
 }

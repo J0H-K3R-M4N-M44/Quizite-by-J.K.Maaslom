@@ -18,7 +18,7 @@ session_start();
         <button type="button" class="icon-btn" id="drawer-close-btn" aria-label="Close sidebar">✕</button>
       </div>
 
-      <nav class="sidebar-section">
+      <nav class="sidebar-section" aria-label="Primary Views">
         <p class="sidebar-label">Views</p>
         <button type="button" class="nav-item is-active" data-nav="hero">🏠 Setup &amp; Hero</button>
         <button type="button" class="nav-item" data-nav="stage">🎯 Active Stage</button>
@@ -48,6 +48,16 @@ session_start();
         <p class="helper-note">
           Prompts "Are you sure?" before grading typed identification answers (helpful for case-sensitive acronyms like <code>RA 10173</code>).
         </p>
+
+        <label class="field-group pref-field" for="exam-pace-select">
+          <span>Exam Sim Pace</span>
+          <select id="exam-pace-select">
+            <option value="30">30 sec / item (Speed Drill)</option>
+            <option value="45">45 sec / item (Brisk)</option>
+            <option value="60" selected>60 sec / item (Standard)</option>
+            <option value="90">90 sec / item (Extended)</option>
+          </select>
+        </label>
       </div>
 
       <div class="sidebar-footer">
@@ -230,6 +240,7 @@ session_start();
                 <button type="button" class="btn btn-secondary btn-sm" id="export-json-btn">Export JSON</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="export-csv-btn">Export CSV</button>
                 <button type="button" class="btn btn-ghost btn-sm" id="refresh-history-btn">Refresh</button>
+                <button type="button" class="btn btn-danger btn-sm" id="clear-history-btn">Clear History</button>
               </div>
             </div>
             <p class="helper-note" id="history-status-note">Loaded from JSON primary store with MySQL backup.</p>

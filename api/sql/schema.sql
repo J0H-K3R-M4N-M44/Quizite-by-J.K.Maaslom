@@ -30,4 +30,9 @@ CREATE TABLE IF NOT EXISTS quiz_runs (
   seconds_elapsed INT UNSIGNED NOT NULL DEFAULT 0,
   missed_json JSON NULL,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
+);  
+
+USE sp301_game;
+
+ALTER TABLE user_preferences
+  ADD COLUMN IF NOT EXISTS exam_seconds_per_question INT UNSIGNED NOT NULL DEFAULT 60;
