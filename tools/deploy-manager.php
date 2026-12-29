@@ -376,8 +376,9 @@ final class QuiziteDeployManager
             echo "   - The repo root runs directly on XAMPP PHP 8.2+ (default mode is php-host).\n";
             echo "   - Or copy {$target['outputDir']}/ into a clean htdocs subfolder (Apache honors .htaccess deny rules).\n\n";
             echo "2. Container PHP Host (Railway / Render / Fly.io):\n";
-            echo "   - First run: php tools/deploy-manager.php build php-host && php tools/deploy-manager.php verify php-host\n";
-            echo "   - Deploy {$target['outputDir']}/ using its bundled PHP 8.3 Apache Dockerfile.\n";
+            echo "   - Option A (GitHub Auto-Deploy): Connect branch 'early-deployment'; the root multi-stage\n";
+            echo "     Dockerfile runs 'php tools/deploy-manager.php build php-host' automatically.\n";
+            echo "   - Option B (Local Bundle Deploy): Run 'build php-host' + 'verify php-host', then deploy {$target['outputDir']}/.\n";
             echo "   - Persistence note: container disks reset on redeploy. Mount a persistent volume at\n";
             echo "     QUIZITE_DATA_DIR=/var/lib/quizite-data OR set QUIZITE_DB_ENABLED=1 with QUIZITE_DB_*\n";
             echo "     (and run api/sql/schema.sql on your managed MySQL/MariaDB database).\n\n";
@@ -390,10 +391,14 @@ final class QuiziteDeployManager
                 echo "  - {$waiver}\n";
             }
             echo "\nSteps to publish static preview on Cloudflare Pages:\n";
-            echo "1. Run: php tools/deploy-manager.php build cf-static && php tools/deploy-manager.php verify cf-static\n";
-            echo "2. Option A (Direct Upload in Cloudflare Dashboard):\n";
-            echo "   - Workers & Pages -> Create -> Pages -> Direct Upload -> select folder '{$target['outputDir']}'.\n";
-            echo "3. Option B (Wrangler CLI, if Node/Wrangler is installed):\n";
+            echo "1. Option A (GitHub Auto-Deploy in Cloudflare Pages):\n";
+            echo "   - Connect branch 'early-deployment'\n";
+            echo "   - Build command:          node tools/build-cf-static.mjs\n";
+            echo "   - Build output directory: {$target['outputDir']}\n";
+            echo "2. Option B (Direct Upload from your PC):\n";
+            echo "   - Run: php tools/deploy-manager.php build cf-static && php tools/deploy-manager.php verify cf-static\n";
+            echo "   - Cloudflare Dashboard -> Workers & Pages -> Create -> Pages -> Direct Upload -> '{$target['outputDir']}'.\n";
+            echo "3. Option C (Wrangler CLI, if Node/Wrangler is installed):\n";
             echo "   - npx wrangler pages deploy {$target['outputDir']} --project-name=quizite-preview\n";
         }
 
@@ -890,8 +895,10 @@ JS;
     /** @return array{branch:string,sha:string} */
     private function getGitInfo(): array
     {
-        $branch = trim($this->runProcess(['git', '-C', $this->rootDir, 'rev-parse', '--abbrev-ref', 'HEAD'])['output']);
-        $sha = trim($this->runProcess(['git', '-C', $this->rootDir, 'rev-parse', 'HEAD'])['output']);
+        $branchRes = $this->runProcess(['git', '-C', $this->rootDir, 'rev-parse', '--abbrev-ref', 'HEAD']);
+        $shaRes = $this->runProcess(['git', '-C', $this->rootDir, 'rev-parse', 'HEAD']);
+        $branch = $branchRes['exitCode'] === 0 ? trim($branchRes['output']) : '';
+        $sha = $shaRes['exitCode'] === 0 ? trim($shaRes['output']) : '';
         return [
             'branch' => $branch !== '' ? $branch : 'unknown',
             'sha'    => $sha !== '' ? $sha : 'unknown',
