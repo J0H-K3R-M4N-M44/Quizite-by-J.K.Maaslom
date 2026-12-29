@@ -1,0 +1,10 @@
+{
+  // Cloudflare Workers Static Assets configuration for cf-static preview deploys.
+  // Build command:  node tools/build-cf-static.mjs
+  // Deploy command: npx wrangler deploy
+  "name": "quizite-by-j-k-maaslom",
+  "compatibility_date": "2026-12-29",
+  "assets": {
+    "directory": "./dist/cf-static"
+  }
+}
