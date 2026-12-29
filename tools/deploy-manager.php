@@ -475,6 +475,7 @@ final class QuiziteDeployManager
         }
         $env['QUIZITE_DATA_DIR'] = $tempDataDir;
         $env['QUIZITE_DB_ENABLED'] = '0';
+        $env['QUIZITE_ALLOW_TEST_CLOCK'] = '1';
 
         $descriptors = [
             0 => ['pipe', 'r'],
@@ -924,6 +925,225 @@ final class QuiziteDeployManager
             }
             echo "[OK]   B09 locked Practice, S13 reference runs (6/10=60%, 0/10=0%, 10/10=100%, 2/3=67%), idempotent finish, and clear verified.\n";
 
+            // 6b. M3 (B10-B12): Durable saves, receipt replay, stale edit 409, Exam timing/flags/privacy, atomic expiry & resume
+            $assertExamPrivacy = static function (string $label, array $resp): bool {
+                $body = (string) ($resp['body'] ?? '');
+                foreach (['"correctAnswer"', '"correctChoiceId"', '"answerIndex"', '"rationale"', '"isCorrect"', '"acceptedAliases"', '"feedback"', '"score"'] as $forbidden) {
+                    if (str_contains($body, $forbidden)) {
+                        echo "[FAIL] Live Exam privacy violation ({$label}): leaked field {$forbidden}.\n";
+                        return false;
+                    }
+                }
+                return true;
+            };
+
+            $this->httpJson('POST', "{$baseUrl}/api/preferences.php", ['examSecondsPerQuestion' => 60], $cookie);
+            $tStart = ['X-Quizite-Test-Now: 2026-12-29T09:00:00Z'];
+            $examStart = $this->httpJson('POST', "{$baseUrl}/api/start.php", [
+                'mode' => 'exam', 'bankId' => 'sp301', 'type' => 'mcq', 'count' => 10, 'seed' => 11,
+            ], $cookie, $tStart);
+            if (
+                $examStart['status'] !== 200
+                || empty($examStart['json']['ok'])
+                || ($examStart['json']['deadlineAt'] ?? '') !== '2026-12-29T09:10:00Z'
+                || (int) ($examStart['json']['remainingSeconds'] ?? -1) !== 600
+                || !$assertExamPrivacy('exam start', $examStart)
+            ) {
+                echo "[FAIL] B11 Exam start deadline (10x60s = 09:10:00Z) or privacy check failed.\n";
+                return false;
+            }
+            $examId = (string) $examStart['json']['attemptId'];
+            $examQs = $examStart['json']['questions'] ?? [];
+
+            // Flag item 0, save choice 0 (v1), revise to choice 1 (v2), save items 1..3 (4 confirmed answers total)
+            $flagRes = $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                'action' => 'flag', 'attemptId' => $examId, 'attemptItemId' => $examQs[0]['attemptItemId'], 'isFlagged' => true, 'operationId' => 'op-flag-0',
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-29T09:01:00Z']);
+            if ($flagRes['status'] !== 200 || empty($flagRes['json']['isFlagged']) || (int) ($flagRes['json']['flaggedCount'] ?? 0) !== 1 || !$assertExamPrivacy('exam flag', $flagRes)) {
+                echo "[FAIL] B11 Exam item flag save or privacy check failed.\n";
+                return false;
+            }
+
+            $saveV1 = $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                'attemptId' => $examId, 'attemptItemId' => $examQs[0]['attemptItemId'], 'choiceId' => $examQs[0]['choices'][0]['id'],
+                'expectedVersion' => 0, 'operationId' => 'op-save-v1',
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-29T09:01:30Z']);
+            $saveV2 = $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                'attemptId' => $examId, 'attemptItemId' => $examQs[0]['attemptItemId'], 'choiceId' => $examQs[0]['choices'][1]['id'],
+                'expectedVersion' => 1, 'operationId' => 'op-save-v2',
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-29T09:02:00Z']);
+            if (
+                $saveV1['status'] !== 200 || (int) ($saveV1['json']['version'] ?? 0) !== 1
+                || $saveV2['status'] !== 200 || (int) ($saveV2['json']['version'] ?? 0) !== 2
+                || !$assertExamPrivacy('exam save v1', $saveV1)
+                || !$assertExamPrivacy('exam save v2', $saveV2)
+            ) {
+                echo "[FAIL] B10/B11 Exam answer save/revision or privacy check failed.\n";
+                return false;
+            }
+
+            // 2-Tab stale edit rejected (T17): expectedVersion=1 while confirmed is v2
+            $staleRes = $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                'attemptId' => $examId, 'attemptItemId' => $examQs[0]['attemptItemId'], 'choiceId' => $examQs[0]['choices'][2]['id'],
+                'expectedVersion' => 1, 'operationId' => 'op-stale-tab2',
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-29T09:02:30Z']);
+            if (
+                $staleRes['status'] !== 409
+                || ($staleRes['json']['code'] ?? '') !== 'STALE_VERSION'
+                || (int) ($staleRes['json']['confirmedVersion'] ?? 0) !== 2
+                || ($staleRes['json']['confirmedResponse']['choiceId'] ?? '') !== $examQs[0]['choices'][1]['id']
+                || !$assertExamPrivacy('stale version', $staleRes)
+            ) {
+                echo "[FAIL] B10 stale-version (409 STALE_VERSION) protection failed.\n";
+                return false;
+            }
+
+            // Save items 1, 2, 3 so 4 answers are confirmed
+            for ($k = 1; $k <= 3; $k++) {
+                $sk = $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                    'attemptId' => $examId, 'attemptItemId' => $examQs[$k]['attemptItemId'], 'choiceId' => $examQs[$k]['choices'][0]['id'],
+                    'expectedVersion' => 0, 'operationId' => "op-save-k{$k}",
+                ], $cookie, ['X-Quizite-Test-Now: 2026-12-29T09:03:00Z']);
+                if ($sk['status'] !== 200 || !$assertExamPrivacy("exam save k{$k}", $sk)) {
+                    echo "[FAIL] Saving confirmed Exam answer {$k} failed.\n";
+                    return false;
+                }
+            }
+
+            // Durable resume without session cookie at 09:05:00Z (T18): exact 4 answers, flag, fixed deadline (300s left), zero key leak
+            $emptyCookie = '';
+            $resumedExam = $this->httpJson('GET', "{$baseUrl}/api/start.php", null, $emptyCookie, ['X-Quizite-Test-Now: 2026-12-29T09:05:00Z']);
+            $ra = $resumedExam['json']['activeAttempt'] ?? null;
+            if (
+                !$ra
+                || ($ra['attemptId'] ?? '') !== $examId
+                || (int) ($ra['answeredCount'] ?? -1) !== 4
+                || (int) ($ra['flaggedCount'] ?? -1) !== 1
+                || ($ra['deadlineAt'] ?? '') !== '2026-12-29T09:10:00Z'
+                || (int) ($ra['remainingSeconds'] ?? -1) !== 300
+                || empty($ra['questions'][0]['isFlagged'])
+                || ($ra['questions'][0]['selectedChoiceId'] ?? '') !== $examQs[0]['choices'][1]['id']
+                || !$assertExamPrivacy('exam resume', $resumedExam)
+            ) {
+                echo "[FAIL] B12 durable Exam resume across fresh session failed.\n";
+                return false;
+            }
+
+            // Exact clock boundary T11 + lost-reply receipt replay T16:
+            // 09:09:59Z accepted; replaying SAME operationId at 09:10:05Z recovers original receipt; NEW edit at 09:10:00Z rejected!
+            $edgeOk = $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                'attemptId' => $examId, 'attemptItemId' => $examQs[4]['attemptItemId'], 'choiceId' => $examQs[4]['choices'][0]['id'],
+                'expectedVersion' => 0, 'operationId' => 'op-edge-090959',
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-29T09:09:59Z']);
+            if ($edgeOk['status'] !== 200 || (int) ($edgeOk['json']['version'] ?? 0) !== 1 || !$assertExamPrivacy('edge 09:09:59', $edgeOk)) {
+                echo "[FAIL] B11 Exam edit at 09:09:59Z (deadline - 1s) was not accepted.\n";
+                return false;
+            }
+
+            $replayAfterExpiry = $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                'attemptId' => $examId, 'attemptItemId' => $examQs[4]['attemptItemId'], 'choiceId' => $examQs[4]['choices'][0]['id'],
+                'expectedVersion' => 0, 'operationId' => 'op-edge-090959',
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-29T09:10:05Z']);
+            if (
+                $replayAfterExpiry['status'] !== 200
+                || empty($replayAfterExpiry['json']['replayed'])
+                || (int) ($replayAfterExpiry['json']['version'] ?? 0) !== 1
+            ) {
+                echo "[FAIL] B10 lost-reply operationId replay check (before expiry check) failed.\n";
+                return false;
+            }
+
+            $lateAtDeadline = $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                'attemptId' => $examId, 'attemptItemId' => $examQs[5]['attemptItemId'], 'choiceId' => $examQs[5]['choices'][0]['id'],
+                'expectedVersion' => 0, 'operationId' => 'op-late-091000',
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-29T09:10:00Z']);
+            $lateAfterDeadline = $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                'attemptId' => $examId, 'attemptItemId' => $examQs[5]['attemptItemId'], 'choiceId' => $examQs[5]['choices'][0]['id'],
+                'expectedVersion' => 0, 'operationId' => 'op-late-091001',
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-29T09:10:01Z']);
+            if (
+                $lateAtDeadline['status'] !== 409
+                || ($lateAtDeadline['json']['code'] ?? '') !== 'ATTEMPT_EXPIRED'
+                || (int) ($lateAtDeadline['json']['run']['blankCount'] ?? -1) !== 5
+                || ($lateAtDeadline['json']['run']['recordedAt'] ?? '') !== '2026-12-29T09:10:00Z'
+                || $lateAfterDeadline['status'] !== 409
+                || ($lateAfterDeadline['json']['run']['resultId'] ?? 'a') !== ($lateAtDeadline['json']['run']['resultId'] ?? 'b')
+            ) {
+                echo "[FAIL] B11/B12 exact expiry boundary (09:10:00Z / 09:10:01Z) rejection or auto-finalization failed.\n";
+                return false;
+            }
+
+            // Replay finish & simultaneous manual finish after expiry -> exact same single resultId, recordedAt, and totals (T14)
+            $finRace1 = $this->httpJson('POST', "{$baseUrl}/api/finish.php", [
+                'attemptId' => $examId, 'closeReason' => 'manual', 'operationId' => 'op-fin-race-1',
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-29T09:10:02Z']);
+            $finRace2 = $this->httpJson('POST', "{$baseUrl}/api/finish.php", [
+                'attemptId' => $examId, 'closeReason' => 'manual', 'operationId' => 'op-fin-race-1',
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-29T09:10:03Z']);
+            $matchingExamRuns = array_values(array_filter(
+                $finRace2['json']['runs'] ?? [],
+                static fn (array $row): bool => ($row['attemptId'] ?? '') === $examId
+            ));
+            if (
+                ($finRace1['json']['run']['resultId'] ?? '') !== ($lateAtDeadline['json']['run']['resultId'] ?? 'x')
+                || ($finRace2['json']['run']['resultId'] ?? '') !== ($lateAtDeadline['json']['run']['resultId'] ?? 'x')
+                || ($finRace1['json']['run']['closeReason'] ?? '') !== 'expired'
+                || ($finRace1['json']['run']['recordedAt'] ?? '') !== '2026-12-29T09:10:00Z'
+                || count($matchingExamRuns) !== 1
+            ) {
+                echo "[FAIL] B12 single-result idempotency across expiry + manual finish + replay failed.\n";
+                return false;
+            }
+
+            // Untouched 10-item Exam reopened TWICE after expiry -> single 0/10 result, 10 blanks, zero extra time (T19)
+            $untouchedStart = $this->httpJson('POST', "{$baseUrl}/api/start.php", [
+                'mode' => 'exam', 'bankId' => 'sp301', 'type' => 'mcq', 'count' => 10, 'seed' => 12,
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-29T10:00:00Z']);
+            $untouchedId = (string) ($untouchedStart['json']['attemptId'] ?? '');
+            $freshCookie2 = '';
+            $reopen1 = $this->httpJson('GET', "{$baseUrl}/api/start.php", null, $freshCookie2, ['X-Quizite-Test-Now: 2026-12-29T10:15:00Z']);
+            $reopen2 = $this->httpJson('GET', "{$baseUrl}/api/start.php?attemptId=" . rawurlencode($untouchedId), null, $freshCookie2, ['X-Quizite-Test-Now: 2026-12-29T10:20:00Z']);
+            $uRun1 = $reopen1['json']['expiredAttempt']['run'] ?? null;
+            $uRun2 = $reopen2['json']['expiredAttempt']['run'] ?? null;
+            if (
+                !$uRun1 || !$uRun2
+                || ($uRun1['attemptId'] ?? '') !== $untouchedId
+                || ($uRun1['resultId'] ?? '') !== ($uRun2['resultId'] ?? 'x')
+                || (int) ($uRun1['correctCount'] ?? -1) !== 0
+                || (int) ($uRun1['blankCount'] ?? -1) !== 10
+                || (int) ($uRun1['accuracy'] ?? -1) !== 0
+                || ($uRun1['recordedAt'] ?? '') !== '2026-12-29T10:10:00Z'
+            ) {
+                echo "[FAIL] B12 untouched expired Exam double-reopen (0/10, 10 blanks, single result) failed.\n";
+                return false;
+            }
+
+            // Guarded Start Over / Abandon + literal HTML plain-text storage check (T18 / T30)
+            $abandonRun = $this->httpJson('POST', "{$baseUrl}/api/start.php", [
+                'mode' => 'practice', 'bankId' => 'sp301', 'type' => 'identification', 'count' => 1, 'seed' => 13,
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-29T11:00:00Z']);
+            $literalGrade = $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                'attemptId' => $abandonRun['json']['attemptId'],
+                'attemptItemId' => $abandonRun['json']['questions'][0]['attemptItemId'],
+                'answerText' => '<b>sample</b>',
+                'expectedVersion' => 0,
+                'operationId' => 'op-literal-html',
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-29T11:00:10Z']);
+            $abandonRes = $this->httpJson('POST', "{$baseUrl}/api/start.php", [
+                'action' => 'abandon', 'attemptId' => $abandonRun['json']['attemptId'],
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-29T11:00:20Z']);
+            if (
+                ($literalGrade['json']['userAnswer'] ?? '') !== '<b>sample</b>'
+                || empty($abandonRes['json']['abandoned'])
+            ) {
+                echo "[FAIL] B12 abandon or literal HTML plain-text preservation failed.\n";
+                return false;
+            }
+
+            // Clean isolated M3 runs before B06 subdir check
+            $this->httpJson('POST', "{$baseUrl}/api/finish.php", ['action' => 'clear'], $cookie);
+            echo "[OK]   B10-B12 receipts/replay, stale-version 409, Exam flags/privacy/clock boundaries (09:09:59/09:10:00/09:10:01), atomic expiry, 0/10 double-reopen, and abandon verified.\n";
+
             // 7. Verify B06 idempotent starter bank loading, provenance reconciliation, and SQLite backup in clean subdir
             if (in_array('sqlite', PDO::getAvailableDrivers(), true)) {
                 $b06Dir = $tempDataDir . '/b06_isolated';
@@ -1131,6 +1351,33 @@ const bank = JSON.parse(fs.readFileSync(bankPath, "utf8"));
   assert.strictEqual(finished.run.missed.length, 23);
   assert.strictEqual(finished.run.recordedAt, "2026-12-29T00:00:00.000Z");
 
+  // M3 Exam parity: live Exam omits keys/score, allows flag + revision, rejects stale expectedVersion, replays operationId
+  const examRun = await engine.startRun({ mode: "exam", type: "mcq", count: 5 });
+  assert.strictEqual(examRun.ok, true);
+  assert.strictEqual("score" in examRun, false);
+  const exItem = examRun.questions[0];
+  const exFlag = await engine.toggleFlag({ attemptItemId: exItem.attemptItemId, isFlagged: true, operationId: "st-flg-1" });
+  assert.strictEqual(exFlag.isFlagged, true);
+  const exV1 = await engine.gradeAnswer({ attemptItemId: exItem.attemptItemId, choiceId: exItem.choices[0].id, expectedVersion: 0, operationId: "st-op-1" });
+  assert.strictEqual(exV1.version, 1);
+  assert.strictEqual("isCorrect" in exV1, false);
+  assert.strictEqual("correctAnswer" in exV1, false);
+  assert.strictEqual("score" in exV1, false);
+  const exReplay = await engine.gradeAnswer({ attemptItemId: exItem.attemptItemId, choiceId: exItem.choices[0].id, expectedVersion: 0, operationId: "st-op-1" });
+  assert.strictEqual(exReplay.replayed, true);
+  const exV2 = await engine.gradeAnswer({ attemptItemId: exItem.attemptItemId, choiceId: exItem.choices[1].id, expectedVersion: 1, operationId: "st-op-2" });
+  assert.strictEqual(exV2.version, 2);
+  let staleHit = false;
+  try {
+    await engine.gradeAnswer({ attemptItemId: exItem.attemptItemId, choiceId: exItem.choices[0].id, expectedVersion: 1, operationId: "st-op-stale" });
+  } catch (err) {
+    staleHit = err.code === "STALE_VERSION";
+  }
+  assert.strictEqual(staleHit, true);
+  const exFin = await engine.finishRun({ secondsElapsed: 40, operationId: "st-fin-1" });
+  assert.strictEqual(exFin.ok, true);
+  assert.strictEqual(exFin.run.total, 5);
+
   const cleared = await engine.clearPastRuns();
   assert.strictEqual(cleared.ok, true);
   assert.strictEqual(cleared.runs.length, 0);
@@ -1147,7 +1394,7 @@ JS;
             return false;
         }
 
-        echo "[OK]   Static engine contract parity verified via Node (preferences, 25-item start, MCQ, case-sensitive/insensitive ID, missed-only, history, clear).\n";
+        echo "[OK]   Static engine contract parity verified via Node (preferences, Practice, Exam privacy/flags/versions/replay, history, clear).\n";
         return true;
     }
 
@@ -1340,15 +1587,21 @@ JS;
 
     /**
      * @param array<string, mixed>|null $payload
+     * @param list<string> $extraHeaders
      * @return array{status:int,body:string,cookie:string,headers:list<string>}
      */
-    private function httpRequest(string $method, string $url, ?array $payload, string $cookie): array
+    private function httpRequest(string $method, string $url, ?array $payload, string $cookie, array $extraHeaders = []): array
     {
         $headers = ['Accept: application/json, text/html'];
         $content = '';
 
         if ($cookie !== '') {
             $headers[] = 'Cookie: ' . $cookie;
+        }
+        foreach ($extraHeaders as $eh) {
+            if (is_string($eh) && trim($eh) !== '') {
+                $headers[] = trim($eh);
+            }
         }
         if ($payload !== null) {
             $content = (string) json_encode($payload, JSON_UNESCAPED_UNICODE);
@@ -1395,11 +1648,12 @@ JS;
 
     /**
      * @param array<string, mixed>|null $payload
+     * @param list<string> $extraHeaders
      * @return array{status:int,json:array<string,mixed>|null,body:string,cookie:string}
      */
-    private function httpJson(string $method, string $url, ?array $payload, string &$cookie): array
+    private function httpJson(string $method, string $url, ?array $payload, string &$cookie, array $extraHeaders = []): array
     {
-        $res = $this->httpRequest($method, $url, $payload, $cookie);
+        $res = $this->httpRequest($method, $url, $payload, $cookie, $extraHeaders);
         if ($res['cookie'] !== '') {
             $cookie = $res['cookie'];
         }

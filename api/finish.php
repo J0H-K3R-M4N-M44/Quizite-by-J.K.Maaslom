@@ -45,11 +45,15 @@ if (($input['action'] ?? '') === 'clear') {
 }
 
 $attemptId = trim((string) ($input['attemptId'] ?? ($_SESSION['sp301']['activeAttemptId'] ?? '')));
+if ($attemptId === '') {
+    $attemptId = quizite_find_resumable_attempt_id($pdo, null) ?? '';
+}
 $secondsElapsed = max(0, (int) ($input['secondsElapsed'] ?? 0));
 $closeReason = ($input['closeReason'] ?? '') === 'expired' ? 'expired' : 'manual';
+$operationId = trim((string) ($input['operationId'] ?? ''));
 
 if ($attemptId !== '') {
-    $finished = quizite_finish_attempt($pdo, $attemptId, $secondsElapsed, $closeReason);
+    $finished = quizite_finish_attempt($pdo, $attemptId, $secondsElapsed, $closeReason, $operationId);
     if (empty($finished['ok'])) {
         $status = (int) ($finished['httpStatus'] ?? 400);
         unset($finished['httpStatus']);
@@ -78,7 +82,7 @@ $record = [
     'accuracy'       => $accuracy,
     'secondsElapsed' => $secondsElapsed,
     'missed'         => $missed,
-    'recordedAt'     => gmdate('c'),
+    'recordedAt'     => quizite_iso_from_ts(quizite_now_ts()),
 ];
 
 if (!record_run_with_fallback($record)) {

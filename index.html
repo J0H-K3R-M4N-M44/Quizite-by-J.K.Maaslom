@@ -82,10 +82,11 @@
           </div>
         </div>
 
-        <div class="top-bar-stats" id="status-bar" aria-live="polite">
+        <div class="top-bar-stats" id="status-bar">
           <span class="stat-pill" id="stat-mode">Mode: Ready</span>
           <span class="stat-pill" id="stat-progress">Item 0 / 0</span>
           <span class="stat-pill" id="stat-score">Score: 0</span>
+          <span class="stat-pill is-hidden" id="stat-flagged">Flagged: 0</span>
           <span class="stat-pill" id="stat-timer">00:00</span>
         </div>
       </header>
@@ -101,13 +102,16 @@
             </p>
             <p class="helper-note is-hidden" id="runtime-mode-notice" role="note"></p>
 
-            <!-- Active Session Resume Banner -->
+            <!-- Active Session Resume Banner (S16 / T18) -->
             <div class="inline-alert is-hidden" id="resume-active-banner" role="region" aria-label="Active session">
               <div>
                 <strong>Active session in progress</strong>
                 <p class="helper-note" id="resume-active-details"></p>
               </div>
-              <button type="button" class="btn btn-primary btn-sm" id="resume-active-btn">Resume Session</button>
+              <div class="inline-alert-actions">
+                <button type="button" class="btn btn-primary btn-sm" id="resume-active-btn">Resume Session</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="abandon-active-btn">Start Over</button>
+              </div>
             </div>
 
             <!-- Study Setup Filters (B08 / S07) -->
@@ -350,20 +354,46 @@
           </div>
         </section>
 
-        <!-- VIEW 3: QUESTION STAGE (B08 / B09) -->
+        <!-- VIEW 3: QUESTION STAGE (B08–B12) -->
         <section class="view-panel is-hidden" id="stage-view" aria-labelledby="q-prompt">
           <div class="timer-warning is-hidden" id="timer-banner" role="status" aria-live="polite">
             <span id="timer-banner-text">Time running low!</span>
           </div>
 
           <article class="stage-card" id="question-stage">
-            <!-- Item Navigator for Skip & Return (S09 / S23) -->
+            <!-- Exam Navigator Filter Bar (S10 / T10) -->
+            <div class="nav-filter-bar is-hidden" id="nav-filter-bar" role="group" aria-label="Filter items">
+              <button type="button" class="nav-filter-btn is-active" data-nav-filter="all" aria-pressed="true">All</button>
+              <button type="button" class="nav-filter-btn" data-nav-filter="unanswered" aria-pressed="false">Unanswered</button>
+              <button type="button" class="nav-filter-btn" data-nav-filter="flagged" aria-pressed="false">Flagged ⚑</button>
+            </div>
+
+            <!-- Item Navigator for Skip, Flag & Return (S09 / S10 / S23) -->
             <nav class="item-navigator" id="item-navigator" aria-label="Question navigator"></nav>
 
             <div class="stage-meta">
               <span class="badge badge-topic" id="q-topic">Professional Ethics</span>
               <span class="badge badge-type" id="q-type">Multiple Choice</span>
               <span class="badge badge-lock is-hidden" id="q-locked-badge">Checked &amp; Locked</span>
+              <button type="button" class="btn btn-ghost btn-sm flag-btn" id="flag-question-btn" aria-pressed="false">⚑ Flag for Review</button>
+            </div>
+
+            <!-- Durable Save Status Indicator (B10 / S15 / T15 / T29 — polite, never steals focus) -->
+            <div class="save-status-bar is-hidden" id="save-status-bar" role="status" aria-live="polite">
+              <span id="save-status-text"></span>
+              <button type="button" class="btn btn-secondary btn-sm is-hidden" id="retry-save-btn">Retry Save</button>
+            </div>
+
+            <!-- Stale Version Conflict Banner (B10 / S15 / T17) -->
+            <div class="inline-alert is-warning is-hidden" id="conflict-banner" role="alert">
+              <div class="conflict-copy">
+                <strong id="conflict-title">Newer answer saved in another tab</strong>
+                <p id="conflict-details"></p>
+              </div>
+              <div class="inline-alert-actions">
+                <button type="button" class="btn btn-primary btn-sm" id="conflict-keep-confirmed-btn">Keep Newer Confirmed</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="conflict-overwrite-btn">Overwrite With My Draft</button>
+              </div>
             </div>
 
             <h2 class="question-prompt" id="q-prompt" tabindex="-1">Loading question...</h2>
@@ -385,7 +415,7 @@
                 <p class="id-rule-hint" id="id-rule-hint">Case-insensitive matching</p>
               </div>
 
-              <!-- Inline Confirmation Prompt for Identification -->
+              <!-- Inline Confirmation Prompt for Identification (Practice mode) -->
               <div class="confirm-banner is-hidden" id="confirm-banner" role="alert">
                 <p id="confirm-text">Are you sure you want to submit this answer?</p>
                 <div class="confirm-actions">
@@ -396,12 +426,13 @@
 
               <div class="stage-actions">
                 <button type="submit" class="btn btn-primary" id="submit-answer-btn">Check Answer</button>
+                <button type="button" class="btn btn-ghost is-hidden" id="prev-question-btn">← Previous</button>
                 <button type="button" class="btn btn-secondary" id="skip-question-btn">Skip for Now</button>
                 <button type="button" class="btn btn-ghost" id="finish-early-btn">Finish Session</button>
               </div>
             </form>
 
-            <!-- Feedback & Rationale Drawer -->
+            <!-- Feedback & Rationale Drawer (Practice mode only — never shown in live Exam) -->
             <div class="feedback-drawer is-hidden" id="feedback-drawer" aria-live="polite">
               <div class="feedback-header">
                 <strong id="feedback-status">Correct!</strong>
@@ -413,11 +444,14 @@
           </article>
         </section>
 
-        <!-- VIEW 4: SUMMARY SCREEN (S13) -->
+        <!-- VIEW 4: SUMMARY SCREEN (S13 / S14) -->
         <section class="view-panel is-hidden" id="summary-view" aria-labelledby="summary-heading">
           <div class="summary-card">
-            <span class="eyebrow">Run Complete</span>
+            <span class="eyebrow" id="summary-eyebrow">Run Complete</span>
             <h2 id="summary-heading" tabindex="-1">Performance Breakdown</h2>
+            <div class="inline-alert is-warning is-hidden" id="summary-expired-banner" role="status">
+              <p id="summary-expired-text"></p>
+            </div>
             <div class="summary-metrics">
               <div class="metric-box">
                 <span class="metric-value" id="sum-score">0 / 0</span>
@@ -503,6 +537,18 @@
       <div class="editor-actions">
         <button type="button" class="btn btn-secondary" id="finish-cancel-btn">Return to Session</button>
         <button type="button" class="btn btn-primary" id="finish-confirm-btn">Confirm &amp; Finish</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Deliberate Start Over / Abandon Confirmation Modal (S16 / T18 — Cancel preserves progress) -->
+  <div class="modal-backdrop is-hidden" id="abandon-modal" role="dialog" aria-modal="true" aria-labelledby="abandon-modal-title">
+    <div class="modal-card">
+      <h3 id="abandon-modal-title">Start Over?</h3>
+      <p id="abandon-modal-message">Your current in-progress answers and flags will be discarded if you start over. Keep your active session to continue where you left off.</p>
+      <div class="editor-actions">
+        <button type="button" class="btn btn-secondary" id="abandon-cancel-btn">Keep Active Session</button>
+        <button type="button" class="btn btn-danger" id="abandon-confirm-btn">Discard &amp; Start Over</button>
       </div>
     </div>
   </div>

@@ -2,14 +2,17 @@
  * Quizite browser-only static engine (packaged for cf-static / Cloudflare Pages preview only).
  * Implements the unified QuiziteClient contract over the static SP 301 JSON bank and localStorage,
  * including M2 shuffled choice identities, eligibility checks, Quick Review, locked Practice
- * feedback, and exact S13 scoring. Authoring mutations require the authoritative PHP Host.
+ * feedback, exact S13 scoring, and M3 Exam deadlines, flagging, revisions, live-key-hidden
+ * responses, operationId replay, optimistic version checks, and localStorage session resume.
+ * Authoring mutations and server-authoritative timing/privacy require PHP Host.
  */
 (function initQuiziteStaticEngine(globalScope) {
   "use strict";
 
   const STORAGE_KEYS = Object.freeze({
     preferences: "quizite.static.preferences.v1",
-    runs: "quizite.static.runs.v1"
+    runs: "quizite.static.runs.v1",
+    activeAttempt: "quizite.static.activeAttempt.v1"
   });
 
   const DEFAULT_PREFERENCES = Object.freeze({
@@ -117,6 +120,14 @@
     return createMemoryStorage();
   }
 
+  function makeCodedError(message, code, data = null) {
+    const err = new Error(message);
+    err.code = code;
+    err.status = code === "ATTEMPT_EXPIRED" || code === "STALE_VERSION" || code === "RESPONSE_LOCKED" ? 409 : 400;
+    if (data) err.data = data;
+    return err;
+  }
+
   function create(runtime = {}, hooks = {}) {
     const storage = resolveStorage(hooks.storage);
     const nowFn = typeof hooks.now === "function" ? hooks.now : () => new Date();
@@ -125,6 +136,7 @@
 
     let cachedBank = null;
     let activeRun = null;
+    const receipts = new Map();
 
     function readJson(key, fallback) {
       try {
@@ -143,6 +155,38 @@
       } catch {
         return false;
       }
+    }
+
+    function persistActiveRun() {
+      if (!activeRun || activeRun.status !== "active") {
+        try {
+          storage.removeItem(STORAGE_KEYS.activeAttempt);
+        } catch {
+          // Ignore storage error
+        }
+        return;
+      }
+      writeJson(STORAGE_KEYS.activeAttempt, {
+        attemptId: activeRun.attemptId,
+        mode: activeRun.mode,
+        bankId: activeRun.bankId,
+        topic: activeRun.topic,
+        type: activeRun.type,
+        quickReview: activeRun.quickReview,
+        status: activeRun.status,
+        startedAt: activeRun.startedAt,
+        deadlineAt: activeRun.deadlineAt,
+        examTotalSeconds: activeRun.examTotalSeconds,
+        preferences: activeRun.preferences,
+        items: activeRun.items.map((it) => ({
+          attemptItemId: it.attemptItemId,
+          ordinal: it.ordinal,
+          questionId: it.question.id,
+          displayChoiceIds: it.displayChoices.map((c) => c.id),
+          isFlagged: Boolean(it.isFlagged),
+          response: it.response
+        }))
+      });
     }
 
     function readPreferences() {
@@ -188,6 +232,157 @@
       return cachedBank;
     }
 
+    async function hydrateStoredActiveRun() {
+      if (activeRun) return activeRun;
+      const saved = readJson(STORAGE_KEYS.activeAttempt, null);
+      if (!saved || saved.status !== "active" || !Array.isArray(saved.items)) return null;
+      const bank = await loadQuestionBank();
+      const bankById = new Map(bank.map((q) => [q.id, q]));
+      const itemsByItemId = new Map();
+      const itemsByLegacyId = new Map();
+      const items = [];
+
+      for (const sItem of saved.items) {
+        const q = bankById.get(sItem.questionId);
+        if (!q) continue;
+        let displayChoices = [];
+        if (q.type === "mcq") {
+          const byCid = new Map(q.choices.map((c) => [c.id, c]));
+          displayChoices = (Array.isArray(sItem.displayChoiceIds) ? sItem.displayChoiceIds : [])
+            .map((cid) => byCid.get(cid))
+            .filter(Boolean);
+          if (displayChoices.length === 0) displayChoices = q.choices.slice();
+        }
+        const entry = {
+          attemptItemId: sItem.attemptItemId,
+          ordinal: sItem.ordinal,
+          question: q,
+          displayChoices,
+          isFlagged: Boolean(sItem.isFlagged),
+          response: sItem.response || null
+        };
+        items.push(entry);
+        itemsByItemId.set(entry.attemptItemId, entry);
+        itemsByLegacyId.set(q.id, entry);
+      }
+
+      if (items.length === 0) return null;
+      activeRun = {
+        attemptId: saved.attemptId,
+        mode: saved.mode === "exam" ? "exam" : "practice",
+        bankId: saved.bankId || "sp301",
+        topic: saved.topic || "all",
+        type: saved.type || "all",
+        quickReview: Boolean(saved.quickReview),
+        status: "active",
+        startedAt: saved.startedAt,
+        deadlineAt: saved.deadlineAt || null,
+        examTotalSeconds: saved.examTotalSeconds || null,
+        preferences: saved.preferences || readPreferences(),
+        items,
+        itemsByItemId,
+        itemsByLegacyId,
+        result: null
+      };
+      return activeRun;
+    }
+
+    function isRunExpired(run, nowDate) {
+      if (!run || run.mode !== "exam" || !run.deadlineAt) return false;
+      return nowDate.getTime() >= new Date(run.deadlineAt).getTime();
+    }
+
+    function remainingSecondsForRun(run, nowDate) {
+      if (!run || run.mode !== "exam" || !run.deadlineAt) return null;
+      return Math.max(0, Math.floor((new Date(run.deadlineAt).getTime() - nowDate.getTime()) / 1000));
+    }
+
+    function serializeActiveRun(run, nowDate) {
+      const isPractice = run.mode !== "exam";
+      let score = 0;
+      let answeredCount = 0;
+      let flaggedCount = 0;
+
+      const questions = run.items.map((it) => {
+        const q = it.question;
+        const hasSaved = Boolean(it.response);
+        if (hasSaved) answeredCount += 1;
+        if (it.isFlagged) flaggedCount += 1;
+        if (isPractice && hasSaved && it.response.isCorrect) score += 1;
+
+        const pub = {
+          id: q.id,
+          attemptItemId: it.attemptItemId,
+          ordinal: it.ordinal,
+          questionUid: q.questionUid,
+          revisionId: q.revisionId,
+          revisionNumber: q.revisionNumber,
+          topic: q.topic,
+          type: q.type,
+          prompt: q.prompt,
+          isFlagged: Boolean(it.isFlagged),
+          isAnswered: hasSaved,
+          isLocked: Boolean(hasSaved && it.response.isLocked),
+          responseVersion: hasSaved ? Number(it.response.version || 1) : 0,
+          savedAt: hasSaved ? it.response.savedAt || null : null
+        };
+
+        if (q.type === "mcq") {
+          pub.choices = it.displayChoices.map((c) => ({ id: c.id, text: c.text }));
+          pub.options = it.displayChoices.map((c) => c.text);
+          if (hasSaved) {
+            pub.selectedChoiceId = it.response.choiceId;
+            pub.selectedIndex = it.displayChoices.findIndex((c) => c.id === it.response.choiceId);
+          }
+        } else {
+          pub.caseSensitive = Boolean(q.caseSensitive);
+          if (hasSaved) {
+            pub.answerText = it.response.typedText || "";
+          }
+        }
+
+        if (isPractice && hasSaved && it.response.isLocked) {
+          pub.feedback = {
+            isCorrect: Boolean(it.response.isCorrect),
+            userAnswer: it.response.userAnswer || "",
+            correctAnswer: it.response.correctAnswer || "",
+            acceptedAliases: Array.isArray(q.aliases) ? q.aliases : [],
+            correctChoiceId: it.response.correctChoiceId || null,
+            rationale: q.rationale || ""
+          };
+        }
+
+        return pub;
+      });
+
+      const payload = {
+        ok: true,
+        attemptId: run.attemptId,
+        status: "active",
+        mode: run.mode,
+        bankId: run.bankId,
+        topic: run.topic,
+        type: run.type,
+        quickReview: run.quickReview,
+        startedAt: run.startedAt,
+        deadlineAt: run.deadlineAt,
+        serverNow: nowDate.toISOString(),
+        remainingSeconds: remainingSecondsForRun(run, nowDate),
+        examTotalSeconds: run.examTotalSeconds,
+        total: run.items.length,
+        answeredCount,
+        blankCount: Math.max(0, run.items.length - answeredCount),
+        flaggedCount,
+        preferences: run.preferences,
+        questions
+      };
+
+      if (isPractice) {
+        payload.score = score;
+      }
+      return payload;
+    }
+
     function filterBank(bank, filters = {}) {
       const topic = typeof filters.topic === "string" && filters.topic !== "" ? filters.topic : "all";
       const type = typeof filters.type === "string" && filters.type !== "" ? filters.type : "all";
@@ -222,7 +417,120 @@
       };
     }
 
-    return {
+    function finalizeActiveRunSync(payload = {}) {
+      const nowDate = nowFn();
+      if (activeRun && activeRun.result) {
+        return {
+          ok: true,
+          alreadyClosed: true,
+          replayed: false,
+          run: activeRun.result,
+          runs: readRunsAscending().slice().reverse()
+        };
+      }
+
+      let correctCount = 0;
+      let wrongCount = 0;
+      let blankCount = 0;
+      let missed = [];
+      let total = 0;
+
+      if (activeRun) {
+        total = activeRun.items.length;
+        activeRun.items.forEach((it) => {
+          const q = it.question;
+          const correctText =
+            q.type === "mcq"
+              ? (it.displayChoices.find((c) => c.isCorrect) || { text: "" }).text
+              : q.answer;
+          if (!it.response) {
+            blankCount += 1;
+            missed.push({
+              questionId: q.id,
+              questionUid: q.questionUid,
+              prompt: q.prompt,
+              isFlagged: Boolean(it.isFlagged),
+              status: "blank",
+              userAnswer: "(Blank)",
+              correctAnswer: correctText,
+              rationale: q.rationale
+            });
+          } else if (it.response.isCorrect) {
+            correctCount += 1;
+          } else {
+            wrongCount += 1;
+            missed.push({
+              questionId: q.id,
+              questionUid: q.questionUid,
+              prompt: q.prompt,
+              isFlagged: Boolean(it.isFlagged),
+              status: "wrong",
+              userAnswer: it.response.userAnswer,
+              correctAnswer: correctText,
+              rationale: q.rationale
+            });
+          }
+        });
+        activeRun.status = "closed";
+      } else {
+        total = Math.max(0, Number.parseInt(String(payload.total ?? 0), 10) || 0);
+        correctCount = Math.max(0, Number.parseInt(String(payload.score ?? 0), 10) || 0);
+        missed = Array.isArray(payload.missed) ? payload.missed : [];
+        wrongCount = missed.length;
+        blankCount = Math.max(0, total - correctCount - wrongCount);
+      }
+
+      const expired = activeRun && isRunExpired(activeRun, nowDate);
+      const closeReason = expired || payload.closeReason === "expired" ? "expired" : "manual";
+      const closedAtIso = expired && activeRun.deadlineAt ? activeRun.deadlineAt : nowDate.toISOString();
+      const attemptId = activeRun ? activeRun.attemptId : `static-${nowDate.getTime()}`;
+      const accuracy = total > 0 ? Math.round((correctCount / total) * 100) : 0;
+
+      let secondsElapsed = Math.max(0, Number.parseInt(String(payload.secondsElapsed ?? 0), 10) || 0);
+      if (expired && activeRun && activeRun.examTotalSeconds) {
+        secondsElapsed = activeRun.examTotalSeconds;
+      }
+
+      const record = {
+        resultId: `res-${attemptId}`,
+        attemptId,
+        bankId: activeRun ? activeRun.bankId : "sp301",
+        mode: activeRun ? activeRun.mode : payload.mode === "exam" ? "exam" : "practice",
+        topic: activeRun ? activeRun.topic : String(payload.topic || "all"),
+        score: correctCount,
+        total,
+        correctCount,
+        wrongCount,
+        blankCount,
+        accuracy,
+        cleanSweep: total > 0 && correctCount === total,
+        secondsElapsed,
+        closeReason,
+        missed,
+        recordedAt: closedAtIso
+      };
+
+      if (activeRun) {
+        activeRun.result = record;
+        persistActiveRun();
+      }
+
+      const runs = readRunsAscending();
+      runs.push(record);
+      if (!writeJson(STORAGE_KEYS.runs, runs)) {
+        throw new Error("Unable to save completed run to browser storage.");
+      }
+
+      return {
+        ok: true,
+        alreadyClosed: false,
+        replayed: false,
+        run: record,
+        runs: runs.slice().reverse()
+      };
+    }
+
+    const engineApi = {
       async getPreferences() {
         return { ok: true, preferences: readPreferences() };
       },
@@ -310,7 +618,49 @@
       },
 
       async getActiveAttempt() {
-        return { ok: true, activeAttempt: null };
+        const run = await hydrateStoredActiveRun();
+        const nowDate = nowFn();
+        if (!run) {
+          return { ok: true, activeAttempt: null, expiredAttempt: null };
+        }
+        if (run.status === "closed" && run.result) {
+          return {
+            ok: true,
+            activeAttempt: null,
+            expiredAttempt: run.result.closeReason === "expired" ? { status: "closed", expired: true, run: run.result } : null,
+            run: run.result
+          };
+        }
+        if (isRunExpired(run, nowDate)) {
+          const fin = finalizeActiveRunSync({ closeReason: "expired" });
+          return {
+            ok: true,
+            activeAttempt: null,
+            expiredAttempt: { status: "closed", expired: true, closeReason: "expired", run: fin.run },
+            run: fin.run
+          };
+        }
+        return {
+          ok: true,
+          activeAttempt: serializeActiveRun(run, nowDate),
+          expiredAttempt: null
+        };
+      },
+
+      async abandonAttempt() {
+        const run = await hydrateStoredActiveRun();
+        if (!run || run.status !== "active") {
+          return { ok: true, abandoned: false };
+        }
+        const nowDate = nowFn();
+        if (isRunExpired(run, nowDate)) {
+          const fin = finalizeActiveRunSync({ closeReason: "expired" });
+          return { ok: true, abandoned: false, expired: true, run: fin.run };
+        }
+        run.status = "abandoned";
+        activeRun = null;
+        persistActiveRun();
+        return { ok: true, abandoned: true };
       },
 
       async startRun(payload = {}) {
@@ -360,46 +710,31 @@
           selected = selected.slice(0, Math.min(requestedCount, eligibleCount));
         }
 
-        const attemptId = `static-${Date.now()}-${Math.floor(rng() * 1e6)}`;
+        const nowDate = nowFn();
+        const prefs = readPreferences();
+        const examTotalSeconds = mode === "exam" ? selected.length * prefs.examSecondsPerQuestion : null;
+        const deadlineAt =
+          mode === "exam" && examTotalSeconds !== null
+            ? new Date(nowDate.getTime() + examTotalSeconds * 1000).toISOString()
+            : null;
+
+        const attemptId = `static-${nowDate.getTime()}-${Math.floor(rng() * 1e6)}`;
         const itemsByItemId = new Map();
         const itemsByLegacyId = new Map();
-        const clientQuestions = selected.map((q, ordinal) => {
+        const items = selected.map((q, ordinal) => {
           const attemptItemId = `${attemptId}-i${ordinal}`;
-          let displayChoices = [];
-          if (q.type === "mcq") {
-            displayChoices = shuffleArray(q.choices, rng);
-          }
-
-          const internal = {
+          const displayChoices = q.type === "mcq" ? shuffleArray(q.choices, rng) : [];
+          const entry = {
             attemptItemId,
             ordinal,
             question: q,
             displayChoices,
+            isFlagged: false,
             response: null
           };
-          itemsByItemId.set(attemptItemId, internal);
-          itemsByLegacyId.set(q.id, internal);
-
-          const pub = {
-            id: q.id,
-            attemptItemId,
-            ordinal,
-            questionUid: q.questionUid,
-            revisionId: q.revisionId,
-            revisionNumber: q.revisionNumber,
-            topic: q.topic,
-            type: q.type,
-            prompt: q.prompt,
-            isAnswered: false,
-            isLocked: false
-          };
-          if (q.type === "mcq") {
-            pub.choices = displayChoices.map((c) => ({ id: c.id, text: c.text }));
-            pub.options = displayChoices.map((c) => c.text);
-          } else {
-            pub.caseSensitive = Boolean(q.caseSensitive);
-          }
-          return pub;
+          itemsByItemId.set(attemptItemId, entry);
+          itemsByLegacyId.set(q.id, entry);
+          return entry;
         });
 
         activeRun = {
@@ -410,50 +745,105 @@
           type,
           quickReview,
           status: "active",
-          items: selected.map((q, ordinal) => itemsByItemId.get(`${attemptId}-i${ordinal}`)),
+          startedAt: nowDate.toISOString(),
+          deadlineAt,
+          examTotalSeconds,
+          preferences: prefs,
+          items,
           itemsByItemId,
           itemsByLegacyId,
           result: null
         };
+        persistActiveRun();
 
-        return {
-          ok: true,
-          attemptId,
-          status: "active",
-          mode,
-          bankId: "sp301",
-          topic,
-          type,
-          quickReview,
-          score: 0,
-          total: selected.length,
-          answeredCount: 0,
-          blankCount: selected.length,
-          preferences: readPreferences(),
-          questions: clientQuestions
-        };
+        return serializeActiveRun(activeRun, nowDate);
+      },
+
+      async toggleFlag(payload = {}) {
+        return engineApi.gradeAnswer(Object.assign({}, payload, { action: "flag" }));
       },
 
       async gradeAnswer(payload = {}) {
-        if (!activeRun || activeRun.status !== "active") {
-          throw new Error("No active run found. Start a session first.");
+        const opId = payload.operationId ? String(payload.operationId) : "";
+        if (opId && receipts.has(opId)) {
+          return Object.assign({}, receipts.get(opId), { replayed: true });
+        }
+
+        const run = await hydrateStoredActiveRun();
+        const nowDate = nowFn();
+        if (!run || run.status !== "active") {
+          throw makeCodedError("No active run found. Start a session first.", "ATTEMPT_CLOSED");
+        }
+
+        if (isRunExpired(run, nowDate)) {
+          const fin = finalizeActiveRunSync({ closeReason: "expired" });
+          throw makeCodedError(
+            "Exam time expired before this change arrived. Your confirmed answers have been finalized.",
+            "ATTEMPT_EXPIRED",
+            { ok: false, code: "ATTEMPT_EXPIRED", expired: true, run: fin.run }
+          );
         }
 
         let entry = null;
-        if (payload.attemptItemId && activeRun.itemsByItemId.has(payload.attemptItemId)) {
-          entry = activeRun.itemsByItemId.get(payload.attemptItemId);
+        if (payload.attemptItemId && run.itemsByItemId.has(payload.attemptItemId)) {
+          entry = run.itemsByItemId.get(payload.attemptItemId);
         } else if (typeof payload.questionId !== "undefined") {
-          entry = activeRun.itemsByLegacyId.get(Number.parseInt(String(payload.questionId), 10));
+          entry = run.itemsByLegacyId.get(Number.parseInt(String(payload.questionId), 10));
         }
         if (!entry) {
           throw new Error("Invalid question ID for current run.");
         }
 
-        const isPractice = activeRun.mode !== "exam";
+        if (payload.action === "flag") {
+          entry.isFlagged =
+            typeof payload.isFlagged !== "undefined" ? Boolean(payload.isFlagged) : !entry.isFlagged;
+          persistActiveRun();
+          const flaggedCount = run.items.filter((it) => it.isFlagged).length;
+          const out = {
+            ok: true,
+            action: "flag",
+            mode: run.mode,
+            attemptId: run.attemptId,
+            attemptItemId: entry.attemptItemId,
+            questionId: entry.question.id,
+            isFlagged: entry.isFlagged,
+            flaggedCount,
+            operationId: opId || null,
+            replayed: false,
+            serverNow: nowDate.toISOString(),
+            deadlineAt: run.deadlineAt,
+            remainingSeconds: remainingSecondsForRun(run, nowDate)
+          };
+          if (opId) receipts.set(opId, out);
+          return out;
+        }
+
+        const isPractice = run.mode !== "exam";
         if (entry.response && entry.response.isLocked) {
-          const err = new Error("This practice answer is already checked and locked.");
-          err.code = "RESPONSE_LOCKED";
-          throw err;
+          throw makeCodedError("This practice answer is already checked and locked.", "RESPONSE_LOCKED");
+        }
+
+        const currentVersion = entry.response ? Number(entry.response.version || 1) : 0;
+        if (
+          typeof payload.expectedVersion !== "undefined" &&
+          payload.expectedVersion !== null &&
+          Number(payload.expectedVersion) !== currentVersion
+        ) {
+          throw makeCodedError(
+            "A newer confirmed answer was already saved.",
+            "STALE_VERSION",
+            {
+              ok: false,
+              code: "STALE_VERSION",
+              confirmedVersion: currentVersion,
+              confirmedResponse: {
+                type: entry.question.type,
+                choiceId: entry.response ? entry.response.choiceId : null,
+                answerText: entry.response ? entry.response.typedText : null,
+                label: entry.response ? entry.response.userAnswer : "(Blank)"
+              }
+            }
+          );
         }
 
         const q = entry.question;
@@ -492,135 +882,103 @@
           isCorrect = evaluateIdentificationAnswer(trimmed, q.answer, q.aliases, q.caseSensitive);
         }
 
+        const newVersion = currentVersion + 1;
         entry.response = {
           choiceId: selectedChoiceId,
           typedText: q.type === "identification" ? userAnswerLabel : null,
           isCorrect,
           userAnswer: userAnswerLabel,
           correctAnswer: correctAnswerLabel,
+          correctChoiceId,
+          version: newVersion,
+          savedAt: nowDate.toISOString(),
           isLocked: isPractice
         };
+        persistActiveRun();
 
         let score = 0;
         let answeredCount = 0;
-        activeRun.items.forEach((it) => {
+        let flaggedCount = 0;
+        run.items.forEach((it) => {
+          if (it.isFlagged) flaggedCount += 1;
           if (it.response) {
             answeredCount += 1;
             if (it.response.isCorrect) score += 1;
           }
         });
 
-        return {
-          ok: true,
-          attemptId: activeRun.attemptId,
-          attemptItemId: entry.attemptItemId,
-          questionId: q.id,
-          questionUid: q.questionUid,
-          isCorrect,
-          isLocked: isPractice,
-          selectedChoiceId,
-          correctChoiceId,
-          userAnswer: userAnswerLabel,
-          correctAnswer: correctAnswerLabel,
-          rationale: q.rationale,
-          score,
-          total: activeRun.items.length,
-          answeredCount,
-          blankCount: Math.max(0, activeRun.items.length - answeredCount)
-        };
-      },
-
-      async finishRun(payload = {}) {
-        if (activeRun && activeRun.result) {
-          return {
+        let out;
+        if (isPractice) {
+          out = {
             ok: true,
-            run: activeRun.result,
-            runs: readRunsAscending().slice().reverse()
+            mode: "practice",
+            attemptId: run.attemptId,
+            attemptItemId: entry.attemptItemId,
+            questionId: q.id,
+            questionUid: q.questionUid,
+            saved: true,
+            version: newVersion,
+            savedAt: nowDate.toISOString(),
+            operationId: opId || null,
+            replayed: false,
+            isCorrect,
+            isLocked: true,
+            selectedChoiceId,
+            correctChoiceId,
+            userAnswer: userAnswerLabel,
+            correctAnswer: correctAnswerLabel,
+            acceptedAliases: Array.isArray(q.aliases) ? q.aliases : [],
+            rationale: q.rationale,
+            score,
+            total: run.items.length,
+            answeredCount,
+            blankCount: Math.max(0, run.items.length - answeredCount),
+            flaggedCount,
+            serverNow: nowDate.toISOString()
+          };
+        } else {
+          // Strict live Exam response parity (omits keys, rationale, correctness, score)
+          out = {
+            ok: true,
+            mode: "exam",
+            attemptId: run.attemptId,
+            attemptItemId: entry.attemptItemId,
+            questionId: q.id,
+            questionUid: q.questionUid,
+            saved: true,
+            isLocked: false,
+            version: newVersion,
+            savedAt: nowDate.toISOString(),
+            operationId: opId || null,
+            replayed: false,
+            selectedChoiceId,
+            userAnswer: userAnswerLabel,
+            total: run.items.length,
+            answeredCount,
+            blankCount: Math.max(0, run.items.length - answeredCount),
+            flaggedCount,
+            serverNow: nowDate.toISOString(),
+            deadlineAt: run.deadlineAt,
+            remainingSeconds: remainingSecondsForRun(run, nowDate)
           };
         }
 
-        let correctCount = 0;
-        let wrongCount = 0;
-        let blankCount = 0;
-        let missed = [];
-        let total = 0;
+        if (opId) receipts.set(opId, out);
+        return out;
+      },
 
-        if (activeRun) {
-          total = activeRun.items.length;
-          activeRun.items.forEach((it) => {
-            const q = it.question;
-            const correctText =
-              q.type === "mcq"
-                ? (it.displayChoices.find((c) => c.isCorrect) || { text: "" }).text
-                : q.answer;
-            if (!it.response) {
-              blankCount += 1;
-              missed.push({
-                questionId: q.id,
-                questionUid: q.questionUid,
-                prompt: q.prompt,
-                status: "blank",
-                userAnswer: "(Blank)",
-                correctAnswer: correctText,
-                rationale: q.rationale
-              });
-            } else if (it.response.isCorrect) {
-              correctCount += 1;
-            } else {
-              wrongCount += 1;
-              missed.push({
-                questionId: q.id,
-                questionUid: q.questionUid,
-                prompt: q.prompt,
-                status: "wrong",
-                userAnswer: it.response.userAnswer,
-                correctAnswer: correctText,
-                rationale: q.rationale
-              });
-            }
+      async finishRun(payload = {}) {
+        const opId = payload.operationId ? String(payload.operationId) : "";
+        if (opId && receipts.has(opId)) {
+          return Object.assign({}, receipts.get(opId), {
+            replayed: true,
+            runs: readRunsAscending().slice().reverse()
           });
-          activeRun.status = "closed";
-        } else {
-          total = Math.max(0, Number.parseInt(String(payload.total ?? 0), 10) || 0);
-          correctCount = Math.max(0, Number.parseInt(String(payload.score ?? 0), 10) || 0);
-          missed = Array.isArray(payload.missed) ? payload.missed : [];
-          wrongCount = missed.length;
-          blankCount = Math.max(0, total - correctCount - wrongCount);
         }
-
-        const accuracy = total > 0 ? Math.round((correctCount / total) * 100) : 0;
-        const record = {
-          attemptId: activeRun ? activeRun.attemptId : null,
-          bankId: activeRun ? activeRun.bankId : "sp301",
-          mode: activeRun ? activeRun.mode : payload.mode === "exam" ? "exam" : "practice",
-          topic: activeRun ? activeRun.topic : String(payload.topic || "all"),
-          score: correctCount,
-          total,
-          correctCount,
-          wrongCount,
-          blankCount,
-          accuracy,
-          cleanSweep: total > 0 && correctCount === total,
-          secondsElapsed: Math.max(0, Number.parseInt(String(payload.secondsElapsed ?? 0), 10) || 0),
-          missed,
-          recordedAt: nowFn().toISOString()
-        };
-
-        if (activeRun) {
-          activeRun.result = record;
-        }
-
-        const runs = readRunsAscending();
-        runs.push(record);
-        if (!writeJson(STORAGE_KEYS.runs, runs)) {
-          throw new Error("Unable to save completed run to browser storage.");
-        }
-
-        return {
-          ok: true,
-          run: record,
-          runs: runs.slice().reverse()
-        };
+        await hydrateStoredActiveRun();
+        const out = finalizeActiveRunSync(payload);
+        if (opId) receipts.set(opId, out);
+        return out;
       },
 
       async getPastRuns() {
@@ -634,6 +992,8 @@
         return { ok: true, runs: [] };
       }
     };
+
+    return engineApi;
   }
 
   const exported = Object.freeze({

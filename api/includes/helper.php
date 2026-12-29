@@ -93,3 +93,87 @@ function sanitize_question_for_client(array $question): array
 
     return $publicQuestion;
 }
+
+/**
+ * Authoritative server UTC Unix timestamp (S11/S14/R12).
+ * Production always reads server time(). Only when QUIZITE_ALLOW_TEST_CLOCK=1 is set
+ * in an isolated verification harness may a deterministic UTC test timestamp be supplied.
+ */
+function quizite_now_ts(): int
+{
+    if (getenv('QUIZITE_ALLOW_TEST_CLOCK') === '1') {
+        $override = $_SERVER['HTTP_X_QUIZITE_TEST_NOW'] ?? getenv('QUIZITE_TEST_NOW');
+        if (is_string($override) && trim($override) !== '') {
+            $raw = trim($override);
+            if (ctype_digit($raw)) {
+                return (int) $raw;
+            }
+            $parsed = strtotime($raw);
+            if ($parsed !== false) {
+                return $parsed;
+            }
+        }
+    }
+
+    return time();
+}
+
+/**
+ * Format a Unix timestamp as a canonical UTC ISO-8601 string (YYYY-MM-DDTHH:MM:SSZ).
+ */
+function quizite_iso_from_ts(int $ts): string
+{
+    return gmdate('Y-m-d\TH:i:s\Z', $ts);
+}
+
+/**
+ * Parse a stored UTC ISO-8601 timestamp into Unix epoch seconds, or null if blank/invalid.
+ */
+function quizite_parse_utc_ts(?string $iso): ?int
+{
+    if ($iso === null || trim($iso) === '') {
+        return null;
+    }
+    $ts = strtotime($iso);
+    return ($ts === false) ? null : $ts;
+}
+
+/**
+ * Execute a callback inside an immediate write transaction compatible with both SQLite and MySQL/MariaDB.
+ * Uses BEGIN IMMEDIATE on SQLite so concurrent save/expiry/finish races serialize cleanly without lock upgrade deadlocks.
+ *
+ * @template T
+ * @param callable(PDO): T $callback
+ * @return T
+ */
+function quizite_with_write_tx(PDO $pdo, callable $callback)
+{
+    $driver = (string) $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+    if ($driver === 'sqlite') {
+        $pdo->exec('BEGIN IMMEDIATE');
+        try {
+            $result = $callback($pdo);
+            $pdo->exec('COMMIT');
+            return $result;
+        } catch (Throwable $e) {
+            try {
+                $pdo->exec('ROLLBACK');
+            } catch (Throwable $_) {
+                // Ignore if SQLite already auto-rolled back the transaction.
+            }
+            throw $e;
+        }
+    }
+
+    $pdo->beginTransaction();
+    try {
+        $result = $callback($pdo);
+        $pdo->commit();
+        return $result;
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        throw $e;
+    }
+}

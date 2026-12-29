@@ -2,13 +2,155 @@
 declare(strict_types=1);
 
 /**
- * Quizite B08 & B09 Attempt Repository:
- *   - Eligibility filtering by bank, topic, and type (strictly excluding drafts & archived items)
- *   - Insufficient-item and zero-match responses (no silent reduction) + Quick Review preset
- *   - Frozen attempt plan (pinned revision_id per item + shuffled display order keyed by choice_id)
- *   - Revision-pinned grading by choice identity & alias/case-sensitive identification rules (S05/S06/S08)
- *   - Locked practice feedback after commit (S09) and atomic single-result S13 scoring (S12/S13)
+ * Quizite B08–B12 Attempt Repository:
+ *   - B08: Eligibility filtering (excluding drafts & archived), insufficient/zero-match responses,
+ *          Quick Review, frozen attempt plan (pinned revision_id + shuffled choice_id order)
+ *   - B09: Revision-pinned grading by choice identity, alias/case-sensitive identification rules,
+ *          locked Practice feedback after commit, and S13 scoring
+ *   - B10: Operation receipts (prior replay checked before expiry/version), optimistic response
+ *          versioning (HTTP 409 STALE_VERSION), and atomic write transactions
+ *   - B11: Timed Exam mode (server-authoritative deadline_at, item flagging, unrestricted revisions
+ *          before deadline, strict zero-key/zero-score live Exam privacy)
+ *   - B12: Atomic single-result closure (idempotent across double-submit, lost-reply replay, and
+ *          expiry races), auto-finalization on expired reopen, and durable session resume/abandon
  */
+
+/**
+ * Compute a deterministic canonical SHA-256 hash for an idempotent operation payload (B10/T16).
+ *
+ * @param array<string, mixed> $payload
+ */
+function quizite_request_hash(array $payload): string
+{
+    ksort($payload);
+    return hash('sha256', (string) json_encode($payload, JSON_UNESCAPED_UNICODE));
+}
+
+/**
+ * Check operation_receipts BEFORE expiry or version validation so a lost-reply replay
+ * recovers the original committed acknowledgement without another write (B10/T16).
+ *
+ * @return array<string, mixed>|null
+ */
+function quizite_lookup_receipt(
+    PDO $pdo,
+    string $operationId,
+    string $entityType,
+    string $entityId,
+    string $requestHash
+): ?array {
+    if ($operationId === '') {
+        return null;
+    }
+
+    $stmt = $pdo->prepare(
+        'SELECT entity_type, entity_id, request_hash, outcome_json
+         FROM operation_receipts
+         WHERE operation_id = :oid
+         LIMIT 1'
+    );
+    $stmt->execute([':oid' => $operationId]);
+    $row = $stmt->fetch();
+    if ($row === false) {
+        return null;
+    }
+
+    if (
+        (string) $row['entity_type'] !== $entityType
+        || (string) $row['entity_id'] !== $entityId
+        || (string) $row['request_hash'] !== $requestHash
+    ) {
+        return [
+            'ok'         => false,
+            'httpStatus' => 409,
+            'code'       => 'OPERATION_CONFLICT',
+            'error'      => 'This operation ID was already used for a different request.',
+        ];
+    }
+
+    $decoded = json_decode((string) $row['outcome_json'], true);
+    if (!is_array($decoded)) {
+        return null;
+    }
+
+    $decoded['replayed'] = true;
+    $decoded['operationId'] = $operationId;
+    return $decoded;
+}
+
+/**
+ * Persist an operation receipt inside the caller's active write transaction (B10/T16).
+ *
+ * @param array<string, mixed> $outcome
+ */
+function quizite_store_receipt(
+    PDO $pdo,
+    string $operationId,
+    string $entityType,
+    string $entityId,
+    string $requestHash,
+    array $outcome,
+    string $createdAt
+): void {
+    if ($operationId === '') {
+        return;
+    }
+
+    $driver = (string) $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+    $json = (string) json_encode($outcome, JSON_UNESCAPED_UNICODE);
+
+    if ($driver === 'mysql') {
+        $sql = 'INSERT IGNORE INTO operation_receipts (operation_id, entity_type, entity_id, request_hash, outcome_json, created_at)
+                VALUES (:oid, :et, :eid, :rh, :oj, :ca)';
+    } else {
+        $sql = 'INSERT OR IGNORE INTO operation_receipts (operation_id, entity_type, entity_id, request_hash, outcome_json, created_at)
+                VALUES (:oid, :et, :eid, :rh, :oj, :ca)';
+    }
+
+    $pdo->prepare($sql)->execute([
+        ':oid' => $operationId,
+        ':et'  => $entityType,
+        ':eid' => $entityId,
+        ':rh'  => $requestHash,
+        ':oj'  => $json,
+        ':ca'  => $createdAt,
+    ]);
+}
+
+/**
+ * Return true iff an Exam attempt has reached or passed its authoritative server deadline (S11/T11).
+ * Strict rule: serverNow >= deadlineAt => expired (e.g., 09:09:59 ok; 09:10:00 and 09:10:01 expired).
+ *
+ * @param array<string, mixed> $attempt
+ */
+function quizite_is_attempt_expired(array $attempt, int $nowTs): bool
+{
+    if (($attempt['mode'] ?? '') !== 'exam') {
+        return false;
+    }
+    $deadlineTs = quizite_parse_utc_ts(isset($attempt['deadline_at']) ? (string) $attempt['deadline_at'] : null);
+    if ($deadlineTs === null) {
+        return false;
+    }
+    return $nowTs >= $deadlineTs;
+}
+
+/**
+ * Compute remaining seconds for an active Exam attempt on the authoritative server clock.
+ *
+ * @param array<string, mixed> $attempt
+ */
+function quizite_remaining_seconds(array $attempt, int $nowTs): ?int
+{
+    if (($attempt['mode'] ?? '') !== 'exam') {
+        return null;
+    }
+    $deadlineTs = quizite_parse_utc_ts(isset($attempt['deadline_at']) ? (string) $attempt['deadline_at'] : null);
+    if ($deadlineTs === null) {
+        return null;
+    }
+    return max(0, $deadlineTs - $nowTs);
+}
 
 /**
  * Evaluate a typed identification answer against the primary key and accepted aliases (S05/T05).
@@ -50,7 +192,6 @@ function quizite_shuffle_items(array $items, ?int &$rngState = null): array
     $n = count($copy);
     for ($i = $n - 1; $i > 0; $i--) {
         if ($rngState !== null) {
-            // Simple portable 31-bit LCG for deterministic test runs
             $rngState = (($rngState * 1103515245) + 12345) & 0x7fffffff;
             $j = $rngState % ($i + 1);
         } else {
@@ -225,7 +366,29 @@ function quizite_select_eligible_questions(PDO $pdo, array $filters = []): array
 }
 
 /**
- * Create and persist a frozen attempt with pinned revisions and shuffled choice identities (B08).
+ * Find the active attempt ID to resume (session-preferred, then durable DB lookup across restarts, S16/T18/T19).
+ */
+function quizite_find_resumable_attempt_id(PDO $pdo, ?string $sessionAttemptId = null): ?string
+{
+    if ($sessionAttemptId !== null && trim($sessionAttemptId) !== '') {
+        $stmt = $pdo->prepare('SELECT id, status FROM attempts WHERE id = :id LIMIT 1');
+        $stmt->execute([':id' => trim($sessionAttemptId)]);
+        $row = $stmt->fetch();
+        if ($row !== false && (string) $row['status'] === 'active') {
+            return (string) $row['id'];
+        }
+    }
+
+    $row = $pdo->query(
+        "SELECT id FROM attempts WHERE status = 'active' ORDER BY updated_at DESC LIMIT 1"
+    )->fetch();
+
+    return ($row !== false && !empty($row['id'])) ? (string) $row['id'] : null;
+}
+
+/**
+ * Create and persist a frozen attempt with pinned revisions, shuffled choice identities,
+ * and (in Exam mode) a server-authoritative deadline_at (B08/B11).
  *
  * @param array<string, mixed> $input
  * @param array<string, mixed> $preferences
@@ -303,7 +466,14 @@ function quizite_create_attempt(PDO $pdo, array $input, array $preferences): arr
     }
 
     $attemptId = 'att-' . bin2hex(random_bytes(8));
-    $now = gmdate('c');
+    $startedTs = quizite_now_ts();
+    $now = quizite_iso_from_ts($startedTs);
+    $examSecPerQ = normalize_exam_seconds_per_question($preferences['examSecondsPerQuestion'] ?? 60);
+    $examTotalSeconds = ($mode === 'exam') ? (count($shuffled) * $examSecPerQ) : null;
+    $deadlineAt = ($mode === 'exam' && $examTotalSeconds !== null)
+        ? quizite_iso_from_ts($startedTs + $examTotalSeconds)
+        : null;
+
     $frozenPolicy = [
         'mode'                   => $mode,
         'bankId'                 => $bankId,
@@ -311,17 +481,39 @@ function quizite_create_attempt(PDO $pdo, array $input, array $preferences): arr
         'type'                   => $type,
         'quickReview'            => $quickReview,
         'confirmIdentification'  => !empty($preferences['confirmIdentification']),
-        'examSecondsPerQuestion' => normalize_exam_seconds_per_question($preferences['examSecondsPerQuestion'] ?? 60),
+        'examSecondsPerQuestion' => $examSecPerQ,
+        'examTotalSeconds'       => $examTotalSeconds,
     ];
 
-    $pdo->beginTransaction();
-    try {
-        // Ensure bank exists for FK (when bankId==='all', anchor to first selected item's bank)
+    // Auto-finalize any already-expired active Exam before superseding prior unfinished attempts (S11/S16)
+    $priorActiveRows = $pdo->query("SELECT id, mode, deadline_at FROM attempts WHERE status = 'active'")->fetchAll();
+    foreach ($priorActiveRows as $priorRow) {
+        if (quizite_is_attempt_expired($priorRow, $startedTs)) {
+            quizite_finish_attempt($pdo, (string) $priorRow['id'], 0, 'expired');
+        }
+    }
+
+    quizite_with_write_tx($pdo, static function (PDO $tx) use (
+        $attemptId,
+        $bankId,
+        $shuffled,
+        $mode,
+        $topic,
+        $now,
+        $deadlineAt,
+        $frozenPolicy,
+        $forceKeyPosition,
+        &$rngState
+    ): void {
+        // Keep at most one active resumable attempt in the local workspace
+        $tx->prepare("UPDATE attempts SET status = 'abandoned', updated_at = :u WHERE status = 'active'")
+            ->execute([':u' => $now]);
+
         $anchorBankId = ($bankId === 'all') ? (string) $shuffled[0]['bankId'] : $bankId;
 
-        $pdo->prepare(
+        $tx->prepare(
             'INSERT INTO attempts (id, bank_id, mode, topic_filter, status, started_at, deadline_at, policy_json, source_attempt_id, created_at, updated_at)
-             VALUES (:id, :b, :m, :tf, :st, :sa, NULL, :pol, NULL, :c, :u)'
+             VALUES (:id, :b, :m, :tf, :st, :sa, :dl, :pol, NULL, :c, :u)'
         )->execute([
             ':id'  => $attemptId,
             ':b'   => $anchorBankId,
@@ -329,16 +521,17 @@ function quizite_create_attempt(PDO $pdo, array $input, array $preferences): arr
             ':tf'  => $topic,
             ':st'  => 'active',
             ':sa'  => $now,
+            ':dl'  => $deadlineAt,
             ':pol' => json_encode($frozenPolicy, JSON_UNESCAPED_UNICODE),
             ':c'   => $now,
             ':u'   => $now,
         ]);
 
-        $itemStmt = $pdo->prepare(
+        $itemStmt = $tx->prepare(
             'INSERT INTO attempt_items (id, attempt_id, ordinal, question_id, revision_id, is_flagged, available_points)
              VALUES (:id, :a, :ord, :qid, :rid, 0, 1)'
         );
-        $choiceStmt = $pdo->prepare(
+        $choiceStmt = $tx->prepare(
             'INSERT INTO attempt_item_choices (attempt_item_id, display_ordinal, choice_id)
              VALUES (:ai, :dord, :cid)'
         );
@@ -367,14 +560,7 @@ function quizite_create_attempt(PDO $pdo, array $input, array $preferences): arr
                 }
             }
         }
-
-        $pdo->commit();
-    } catch (Throwable $e) {
-        if ($pdo->inTransaction()) {
-            $pdo->rollBack();
-        }
-        throw $e;
-    }
+    });
 
     $loaded = quizite_load_attempt($pdo, $attemptId);
     if ($loaded === null) {
@@ -385,8 +571,10 @@ function quizite_create_attempt(PDO $pdo, array $input, array $preferences): arr
 }
 
 /**
- * Reload an existing attempt with its frozen question order, pinned revisions,
- * frozen shuffled choices, frozen policy, and any confirmed/locked responses.
+ * Reload an existing attempt with frozen items, choice order, responses, flags, versions, and deadline.
+ * - If an active Exam attempt has passed its server deadline, atomically auto-finalizes once and returns its result (S11/S16/T19).
+ * - If already closed, returns the existing stored single result without adding time or creating a new attempt (T19).
+ * - In active Exam mode, strictly omits keys, rationales, correctness, and running scores (S10/S24/Q03/T30).
  *
  * @return array<string, mixed>|null
  */
@@ -397,6 +585,49 @@ function quizite_load_attempt(PDO $pdo, string $attemptId): ?array
     $attempt = $aStmt->fetch();
     if ($attempt === false) {
         return null;
+    }
+
+    $nowTs = quizite_now_ts();
+    $serverNow = quizite_iso_from_ts($nowTs);
+    $status = (string) $attempt['status'];
+
+    if ($status === 'abandoned') {
+        return [
+            'ok'        => true,
+            'attemptId' => (string) $attempt['id'],
+            'status'    => 'abandoned',
+            'serverNow' => $serverNow,
+        ];
+    }
+
+    // Auto-finalize active Exam attempts that expired while disconnected/closed (S11/S16/T19)
+    if ($status === 'active' && quizite_is_attempt_expired($attempt, $nowTs)) {
+        $finalized = quizite_finish_attempt($pdo, $attemptId, 0, 'expired');
+        return [
+            'ok'          => true,
+            'attemptId'   => (string) $attempt['id'],
+            'status'      => 'closed',
+            'expired'     => true,
+            'closeReason' => (string) ($finalized['run']['closeReason'] ?? 'expired'),
+            'run'         => $finalized['run'] ?? null,
+            'serverNow'   => $serverNow,
+        ];
+    }
+
+    if ($status === 'closed') {
+        $resStmt = $pdo->prepare('SELECT * FROM attempt_results WHERE attempt_id = :id LIMIT 1');
+        $resStmt->execute([':id' => $attemptId]);
+        $existingResult = $resStmt->fetch();
+        $formatted = $existingResult !== false ? quizite_format_result_record($attempt, $existingResult) : null;
+        return [
+            'ok'          => true,
+            'attemptId'   => (string) $attempt['id'],
+            'status'      => 'closed',
+            'expired'     => ($existingResult !== false && (string) $existingResult['close_reason'] === 'expired'),
+            'closeReason' => $existingResult !== false ? (string) $existingResult['close_reason'] : 'manual',
+            'run'         => $formatted,
+            'serverNow'   => $serverNow,
+        ];
     }
 
     $policy = json_decode((string) $attempt['policy_json'], true);
@@ -446,6 +677,7 @@ function quizite_load_attempt(PDO $pdo, string $attemptId): ?array
     $questions = [];
     $score = 0;
     $answeredCount = 0;
+    $flaggedCount = 0;
     $isPractice = ($attempt['mode'] !== 'exam');
 
     foreach ($rows as $row) {
@@ -454,20 +686,26 @@ function quizite_load_attempt(PDO $pdo, string $attemptId): ?array
         $legacyId = $row['legacy_source_id'] !== null ? (int) $row['legacy_source_id'] : ($ordinal + 1);
         $hasSaved = ($row['response_saved_at'] !== null);
         $isLocked = !empty($row['response_locked']);
+        $isFlagged = !empty($row['is_flagged']);
+        if ($isFlagged) {
+            $flaggedCount++;
+        }
 
         $clientQ = [
-            'id'             => $legacyId,
-            'attemptItemId'  => (string) $row['attempt_item_id'],
-            'ordinal'        => $ordinal,
-            'questionUid'    => (string) $row['question_uid'],
-            'revisionId'     => (string) $row['revision_id'],
-            'revisionNumber' => (int) $row['revision_number'],
-            'topic'          => (string) $row['topic'],
-            'type'           => $qType,
-            'prompt'         => (string) $row['prompt'],
-            'isFlagged'      => !empty($row['is_flagged']),
-            'isAnswered'     => $hasSaved,
-            'isLocked'       => $isLocked,
+            'id'              => $legacyId,
+            'attemptItemId'   => (string) $row['attempt_item_id'],
+            'ordinal'         => $ordinal,
+            'questionUid'     => (string) $row['question_uid'],
+            'revisionId'      => (string) $row['revision_id'],
+            'revisionNumber'  => (int) $row['revision_number'],
+            'topic'           => (string) $row['topic'],
+            'type'            => $qType,
+            'prompt'          => (string) $row['prompt'],
+            'isFlagged'       => $isFlagged,
+            'isAnswered'      => $hasSaved,
+            'isLocked'        => $isLocked,
+            'responseVersion' => $hasSaved ? (int) $row['response_version'] : 0,
+            'savedAt'         => $hasSaved ? (string) $row['response_saved_at'] : null,
         ];
 
         $correctChoiceId = null;
@@ -489,14 +727,16 @@ function quizite_load_attempt(PDO $pdo, string $attemptId): ?array
                 $publicChoices[] = ['id' => $cid, 'text' => $ctext];
                 $publicOptions[] = $ctext;
 
-                if (!empty($c['is_correct'])) {
+                if ($isPractice && !empty($c['is_correct'])) {
                     $correctChoiceId = $cid;
                     $correctAnswerText = $ctext;
                 }
                 if ($hasSaved && $row['saved_choice_id'] === $cid) {
                     $selectedIndex = $dPos;
                     $userAnswerText = $ctext;
-                    $isCorrect = !empty($c['is_correct']);
+                    if ($isPractice) {
+                        $isCorrect = !empty($c['is_correct']);
+                    }
                 }
             }
 
@@ -507,32 +747,36 @@ function quizite_load_attempt(PDO $pdo, string $attemptId): ?array
                 $clientQ['selectedIndex'] = $selectedIndex;
             }
         } else {
-            if (!empty($row['aliases_json'])) {
-                $dec = json_decode((string) $row['aliases_json'], true);
-                if (is_array($dec)) {
-                    $aliases = array_values(array_map('strval', $dec));
-                }
-            }
             $clientQ['caseSensitive'] = !empty($row['case_sensitive']);
-            $correctAnswerText = (string) ($row['correct_answer'] ?? '');
             if ($hasSaved) {
                 $userAnswerText = (string) ($row['saved_typed_text'] ?? '');
                 $clientQ['answerText'] = $userAnswerText;
-                $isCorrect = quizite_evaluate_identification_answer(
-                    $userAnswerText,
-                    $correctAnswerText,
-                    $aliases,
-                    !empty($row['case_sensitive'])
-                );
+            }
+            if ($isPractice) {
+                if (!empty($row['aliases_json'])) {
+                    $dec = json_decode((string) $row['aliases_json'], true);
+                    if (is_array($dec)) {
+                        $aliases = array_values(array_map('strval', $dec));
+                    }
+                }
+                $correctAnswerText = (string) ($row['correct_answer'] ?? '');
+                if ($hasSaved) {
+                    $isCorrect = quizite_evaluate_identification_answer(
+                        $userAnswerText,
+                        $correctAnswerText,
+                        $aliases,
+                        !empty($row['case_sensitive'])
+                    );
+                }
             }
         }
 
         if ($hasSaved) {
             $answeredCount++;
-            if ($isCorrect) {
+            if ($isPractice && $isCorrect) {
                 $score++;
             }
-            // In Practice mode, return committed feedback for locked items so refresh restores checked state (S09)
+            // In Practice mode ONLY, return committed feedback for locked items so refresh restores checked state (S09)
             if ($isPractice && $isLocked) {
                 $clientQ['feedback'] = [
                     'isCorrect'       => $isCorrect,
@@ -554,49 +798,91 @@ function quizite_load_attempt(PDO $pdo, string $attemptId): ?array
         'examSecondsPerQuestion' => normalize_exam_seconds_per_question($policy['examSecondsPerQuestion'] ?? 60),
     ];
 
-    return [
-        'ok'            => true,
-        'attemptId'     => (string) $attempt['id'],
-        'status'        => (string) $attempt['status'],
-        'mode'          => (string) $attempt['mode'],
-        'bankId'        => (string) ($policy['bankId'] ?? $attempt['bank_id']),
-        'topic'         => (string) ($policy['topic'] ?? $attempt['topic_filter']),
-        'type'          => (string) ($policy['type'] ?? 'all'),
-        'quickReview'   => !empty($policy['quickReview']),
-        'startedAt'     => (string) $attempt['started_at'],
-        'score'         => $score,
-        'total'         => $total,
-        'answeredCount' => $answeredCount,
-        'blankCount'    => max(0, $total - $answeredCount),
-        'preferences'   => $frozenPrefs,
-        'questions'     => $questions,
+    $payload = [
+        'ok'               => true,
+        'attemptId'        => (string) $attempt['id'],
+        'status'           => 'active',
+        'mode'             => (string) $attempt['mode'],
+        'bankId'           => (string) ($policy['bankId'] ?? $attempt['bank_id']),
+        'topic'            => (string) ($policy['topic'] ?? $attempt['topic_filter']),
+        'type'             => (string) ($policy['type'] ?? 'all'),
+        'quickReview'      => !empty($policy['quickReview']),
+        'startedAt'        => (string) $attempt['started_at'],
+        'deadlineAt'       => $attempt['deadline_at'] !== null ? (string) $attempt['deadline_at'] : null,
+        'serverNow'        => $serverNow,
+        'remainingSeconds' => quizite_remaining_seconds($attempt, $nowTs),
+        'examTotalSeconds' => isset($policy['examTotalSeconds']) ? (int) $policy['examTotalSeconds'] : null,
+        'total'            => $total,
+        'answeredCount'    => $answeredCount,
+        'blankCount'       => max(0, $total - $answeredCount),
+        'flaggedCount'     => $flaggedCount,
+        'preferences'      => $frozenPrefs,
+        'questions'        => $questions,
     ];
+
+    // Live Exam responses strictly omit running score (S10/S24/Q03/T30)
+    if ($isPractice) {
+        $payload['score'] = $score;
+    }
+
+    return $payload;
 }
 
 /**
- * Evaluate and persist an answer against the attempt item's pinned revision & choice identity (B08/B09).
+ * Deliberately abandon an active attempt after explicit user confirmation ("Start over", S16/T18).
+ * If an Exam attempt has already expired on the server clock, auto-finalizes instead of discarding.
  *
- * @param array<string, mixed> $input
  * @return array<string, mixed>
  */
-function quizite_grade_attempt_item(PDO $pdo, string $attemptId, array $input): array
+function quizite_abandon_attempt(PDO $pdo, string $attemptId): array
 {
-    $aStmt = $pdo->prepare('SELECT id, mode, status FROM attempts WHERE id = :id LIMIT 1');
+    $aStmt = $pdo->prepare('SELECT * FROM attempts WHERE id = :id LIMIT 1');
     $aStmt->execute([':id' => $attemptId]);
     $attempt = $aStmt->fetch();
     if ($attempt === false) {
-        return ['ok' => false, 'httpStatus' => 404, 'error' => 'Active attempt not found.'];
-    }
-    if ($attempt['status'] !== 'active') {
-        return ['ok' => false, 'httpStatus' => 409, 'code' => 'ATTEMPT_CLOSED', 'error' => 'This attempt is already closed.'];
+        return ['ok' => false, 'httpStatus' => 404, 'error' => 'Attempt not found.'];
     }
 
+    $nowTs = quizite_now_ts();
+    $now = quizite_iso_from_ts($nowTs);
+
+    if ((string) $attempt['status'] === 'active' && quizite_is_attempt_expired($attempt, $nowTs)) {
+        $finalized = quizite_finish_attempt($pdo, $attemptId, 0, 'expired');
+        return [
+            'ok'          => true,
+            'abandoned'   => false,
+            'expired'     => true,
+            'closeReason' => 'expired',
+            'run'         => $finalized['run'] ?? null,
+        ];
+    }
+
+    if ((string) $attempt['status'] !== 'active') {
+        return ['ok' => true, 'abandoned' => false, 'status' => (string) $attempt['status']];
+    }
+
+    quizite_with_write_tx($pdo, static function (PDO $tx) use ($attemptId, $now): void {
+        $tx->prepare("UPDATE attempts SET status = 'abandoned', updated_at = :u WHERE id = :id AND status = 'active'")
+            ->execute([':u' => $now, ':id' => $attemptId]);
+    });
+
+    return ['ok' => true, 'abandoned' => true, 'attemptId' => $attemptId];
+}
+
+/**
+ * Resolve an attempt item row by attemptItemId or legacy questionId.
+ *
+ * @param array<string, mixed> $input
+ * @return array<string, mixed>|false
+ */
+function quizite_resolve_attempt_item(PDO $pdo, string $attemptId, array $input)
+{
     $attemptItemId = trim((string) ($input['attemptItemId'] ?? ''));
     $questionId = isset($input['questionId']) ? (int) $input['questionId'] : 0;
 
     if ($attemptItemId !== '') {
         $itemStmt = $pdo->prepare(
-            'SELECT ai.id AS attempt_item_id, ai.ordinal, ai.question_id AS question_uid, ai.revision_id,
+            'SELECT ai.id AS attempt_item_id, ai.ordinal, ai.question_id AS question_uid, ai.revision_id, ai.is_flagged,
                     q.legacy_source_id, r.q_type, r.prompt, r.correct_answer, r.aliases_json, r.case_sensitive, r.rationale
              FROM attempt_items ai
              JOIN questions q ON q.id = ai.question_id
@@ -607,7 +893,7 @@ function quizite_grade_attempt_item(PDO $pdo, string $attemptId, array $input): 
         $itemStmt->execute([':aid' => $attemptId, ':aiid' => $attemptItemId]);
     } else {
         $itemStmt = $pdo->prepare(
-            'SELECT ai.id AS attempt_item_id, ai.ordinal, ai.question_id AS question_uid, ai.revision_id,
+            'SELECT ai.id AS attempt_item_id, ai.ordinal, ai.question_id AS question_uid, ai.revision_id, ai.is_flagged,
                     q.legacy_source_id, r.q_type, r.prompt, r.correct_answer, r.aliases_json, r.case_sensitive, r.rationale
              FROM attempt_items ai
              JOIN questions q ON q.id = ai.question_id
@@ -618,29 +904,172 @@ function quizite_grade_attempt_item(PDO $pdo, string $attemptId, array $input): 
         $itemStmt->execute([':aid' => $attemptId, ':qid' => $questionId, ':qid2' => $questionId]);
     }
 
-    $item = $itemStmt->fetch();
+    return $itemStmt->fetch();
+}
+
+/**
+ * Evaluate/persist an answer or toggle an item flag (B08–B11):
+ *   1. Check operation_receipts FIRST (lost-reply replay succeeds even past deadline, T16).
+ *   2. Check authoritative server clock (rejects late Exam edits at/after deadline and auto-finalizes, T11/S14).
+ *   3. Check optimistic expectedVersion inside immediate write transaction (rejects stale tab writes with 409 STALE_VERSION, T17).
+ *   4. Commit response + receipt atomically; strictly omit keys/scores/rationales in live Exam replies (S10/S24/T30).
+ *
+ * @param array<string, mixed> $input
+ * @return array<string, mixed>
+ */
+function quizite_grade_attempt_item(PDO $pdo, string $attemptId, array $input): array
+{
+    $action = strtolower(trim((string) ($input['action'] ?? 'answer')));
+    $operationId = trim((string) ($input['operationId'] ?? ''));
+
+    $item = quizite_resolve_attempt_item($pdo, $attemptId, $input);
     if ($item === false) {
         return ['ok' => false, 'httpStatus' => 404, 'error' => 'Invalid question for current attempt.'];
     }
 
     $resolvedItemId = (string) $item['attempt_item_id'];
     $resolvedLegacyId = $item['legacy_source_id'] !== null ? (int) $item['legacy_source_id'] : ((int) $item['ordinal'] + 1);
-    $isPractice = ($attempt['mode'] !== 'exam');
+    $entityType = ($action === 'flag') ? 'attempt_flag' : 'attempt_response';
 
-    // Check existing response & Practice lock (S09)
-    $existingStmt = $pdo->prepare('SELECT * FROM attempt_responses WHERE attempt_item_id = :ai LIMIT 1');
-    $existingStmt->execute([':ai' => $resolvedItemId]);
-    $existingResp = $existingStmt->fetch();
+    $canonicalPayload = [
+        'action'          => $action,
+        'attemptId'       => $attemptId,
+        'attemptItemId'   => $resolvedItemId,
+        'choiceId'        => isset($input['choiceId']) ? trim((string) $input['choiceId']) : null,
+        'selectedIndex'   => (isset($input['selectedIndex']) && is_numeric($input['selectedIndex'])) ? (int) $input['selectedIndex'] : null,
+        'answerText'      => isset($input['answerText']) ? trim((string) $input['answerText']) : null,
+        'isFlagged'       => array_key_exists('isFlagged', $input) ? (bool) $input['isFlagged'] : null,
+        'expectedVersion' => (isset($input['expectedVersion']) && $input['expectedVersion'] !== '' && is_numeric($input['expectedVersion']))
+            ? (int) $input['expectedVersion']
+            : null,
+    ];
+    $requestHash = quizite_request_hash($canonicalPayload);
 
-    if ($existingResp !== false && !empty($existingResp['is_locked'])) {
+    // STEP 1: Check prior successful replay BEFORE expiry or version checks (B10/T16)
+    if ($operationId !== '') {
+        $replay = quizite_lookup_receipt($pdo, $operationId, $entityType, $resolvedItemId, $requestHash);
+        if ($replay !== null) {
+            return $replay;
+        }
+    }
+
+    // STEP 2: Check attempt state & authoritative server clock BEFORE accepting any change (B11/T11/S14)
+    $aStmt = $pdo->prepare('SELECT * FROM attempts WHERE id = :id LIMIT 1');
+    $aStmt->execute([':id' => $attemptId]);
+    $attempt = $aStmt->fetch();
+    if ($attempt === false) {
+        return ['ok' => false, 'httpStatus' => 404, 'error' => 'Active attempt not found.'];
+    }
+
+    $nowTs = quizite_now_ts();
+    $now = quizite_iso_from_ts($nowTs);
+
+    if ((string) $attempt['status'] !== 'active') {
+        $loadedClosed = quizite_load_attempt($pdo, $attemptId);
+        $wasExpired = !empty($loadedClosed['expired']);
         return [
             'ok'         => false,
             'httpStatus' => 409,
-            'code'       => 'RESPONSE_LOCKED',
-            'error'      => 'This practice answer is already checked and locked.',
+            'code'       => $wasExpired ? 'ATTEMPT_EXPIRED' : 'ATTEMPT_CLOSED',
+            'expired'    => $wasExpired,
+            'run'        => $loadedClosed['run'] ?? null,
+            'serverNow'  => $now,
+            'error'      => $wasExpired
+                ? 'Exam time has already expired. Your confirmed answers were finalized.'
+                : 'This attempt is already closed.',
         ];
     }
 
+    if (quizite_is_attempt_expired($attempt, $nowTs)) {
+        $finalized = quizite_finish_attempt($pdo, $attemptId, 0, 'expired');
+        return [
+            'ok'         => false,
+            'httpStatus' => 409,
+            'code'       => 'ATTEMPT_EXPIRED',
+            'expired'    => true,
+            'run'        => $finalized['run'] ?? null,
+            'serverNow'  => $now,
+            'error'      => 'Exam time expired before this change arrived. Your previously confirmed answers have been finalized.',
+        ];
+    }
+
+    $isPractice = ($attempt['mode'] !== 'exam');
+
+    // STEP 3: Handle persistent item flagging (B11/S10/T10)
+    if ($action === 'flag') {
+        $newFlag = array_key_exists('isFlagged', $input)
+            ? (!empty($input['isFlagged']) ? 1 : 0)
+            : (empty($item['is_flagged']) ? 1 : 0);
+
+        $flagOutcome = quizite_with_write_tx($pdo, static function (PDO $tx) use (
+            $attemptId,
+            $attempt,
+            $resolvedItemId,
+            $resolvedLegacyId,
+            $newFlag,
+            $now,
+            $nowTs,
+            $operationId,
+            $entityType,
+            $requestHash
+        ): array {
+            if ($operationId !== '') {
+                $innerReplay = quizite_lookup_receipt($tx, $operationId, $entityType, $resolvedItemId, $requestHash);
+                if ($innerReplay !== null) {
+                    return $innerReplay;
+                }
+            }
+
+            $chk = $tx->prepare('SELECT status, mode, deadline_at FROM attempts WHERE id = :id LIMIT 1');
+            $chk->execute([':id' => $attemptId]);
+            $curAtt = $chk->fetch();
+            if ($curAtt === false || (string) $curAtt['status'] !== 'active' || quizite_is_attempt_expired($curAtt, $nowTs)) {
+                return [
+                    'ok'         => false,
+                    'httpStatus' => 409,
+                    'code'       => 'ATTEMPT_EXPIRED',
+                    'expired'    => true,
+                    'serverNow'  => $now,
+                    'error'      => 'Exam time expired before flag update could be saved.',
+                ];
+            }
+
+            $tx->prepare('UPDATE attempt_items SET is_flagged = :f WHERE id = :ai')
+                ->execute([':f' => $newFlag, ':ai' => $resolvedItemId]);
+            $tx->prepare('UPDATE attempts SET updated_at = :u WHERE id = :id')
+                ->execute([':u' => $now, ':id' => $attemptId]);
+
+            $fCountStmt = $tx->prepare('SELECT COUNT(*) FROM attempt_items WHERE attempt_id = :aid AND is_flagged = 1');
+            $fCountStmt->execute([':aid' => $attemptId]);
+            $flaggedCount = (int) $fCountStmt->fetchColumn();
+
+            $resp = [
+                'ok'               => true,
+                'action'           => 'flag',
+                'mode'             => (string) $attempt['mode'],
+                'attemptId'        => $attemptId,
+                'attemptItemId'    => $resolvedItemId,
+                'questionId'       => $resolvedLegacyId,
+                'isFlagged'        => ($newFlag === 1),
+                'flaggedCount'     => $flaggedCount,
+                'operationId'      => $operationId !== '' ? $operationId : null,
+                'replayed'         => false,
+                'serverNow'        => $now,
+                'deadlineAt'       => $attempt['deadline_at'] !== null ? (string) $attempt['deadline_at'] : null,
+                'remainingSeconds' => quizite_remaining_seconds($attempt, $nowTs),
+            ];
+
+            if ($operationId !== '') {
+                quizite_store_receipt($tx, $operationId, $entityType, $resolvedItemId, $requestHash, $resp, $now);
+            }
+
+            return $resp;
+        });
+
+        return $flagOutcome;
+    }
+
+    // STEP 4: Validate & prepare answer payload (by choiceId / typed text)
     $qType = ($item['q_type'] === 'identification') ? 'identification' : 'mcq';
     $isCorrect = false;
     $userAnswerLabel = '';
@@ -649,6 +1078,7 @@ function quizite_grade_attempt_item(PDO $pdo, string $attemptId, array $input): 
     $correctChoiceId = null;
     $typedTextToSave = null;
     $aliases = [];
+    $choicesById = [];
 
     if ($qType === 'mcq') {
         $choiceStmt = $pdo->prepare(
@@ -661,11 +1091,10 @@ function quizite_grade_attempt_item(PDO $pdo, string $attemptId, array $input): 
         $choiceStmt->execute([':ai' => $resolvedItemId]);
         $choices = $choiceStmt->fetchAll();
 
-        $byChoiceId = [];
         $byDisplayOrd = [];
         foreach ($choices as $c) {
             $cid = (string) $c['choice_id'];
-            $byChoiceId[$cid] = $c;
+            $choicesById[$cid] = $c;
             $byDisplayOrd[(int) $c['display_ordinal']] = $c;
             if (!empty($c['is_correct'])) {
                 $correctChoiceId = $cid;
@@ -675,8 +1104,8 @@ function quizite_grade_attempt_item(PDO $pdo, string $attemptId, array $input): 
 
         $chosenRow = null;
         $submittedChoiceId = trim((string) ($input['choiceId'] ?? ''));
-        if ($submittedChoiceId !== '' && isset($byChoiceId[$submittedChoiceId])) {
-            $chosenRow = $byChoiceId[$submittedChoiceId];
+        if ($submittedChoiceId !== '' && isset($choicesById[$submittedChoiceId])) {
+            $chosenRow = $choicesById[$submittedChoiceId];
         } elseif (isset($input['selectedIndex']) && is_numeric($input['selectedIndex'])) {
             $idx = (int) $input['selectedIndex'];
             if (isset($byDisplayOrd[$idx])) {
@@ -698,7 +1127,6 @@ function quizite_grade_attempt_item(PDO $pdo, string $attemptId, array $input): 
             return ['ok' => false, 'httpStatus' => 422, 'error' => 'Please enter an identification answer.'];
         }
 
-        $aliases = [];
         if (!empty($item['aliases_json'])) {
             $dec = json_decode((string) $item['aliases_json'], true);
             if (is_array($dec)) {
@@ -717,78 +1145,299 @@ function quizite_grade_attempt_item(PDO $pdo, string $attemptId, array $input): 
         $typedTextToSave = $trimmed;
     }
 
-    // Commit answer before returning feedback (S09)
-    $now = gmdate('c');
+    $hasExpectedVersion = array_key_exists('expectedVersion', $input)
+        && $input['expectedVersion'] !== null
+        && $input['expectedVersion'] !== ''
+        && is_numeric($input['expectedVersion']);
+    $expectedVersion = $hasExpectedVersion ? (int) $input['expectedVersion'] : null;
+
+    // STEP 5: Commit answer + version check + operation receipt atomically (B10/S09/S15/T15/T16/T17)
     $lockFlag = $isPractice ? 1 : 0;
 
-    $pdo->beginTransaction();
-    try {
+    $txResult = quizite_with_write_tx($pdo, static function (PDO $tx) use (
+        $attemptId,
+        $attempt,
+        $resolvedItemId,
+        $resolvedLegacyId,
+        $item,
+        $isPractice,
+        $qType,
+        $choicesById,
+        $selectedChoiceId,
+        $typedTextToSave,
+        $lockFlag,
+        $hasExpectedVersion,
+        $expectedVersion,
+        $operationId,
+        $entityType,
+        $requestHash,
+        $now,
+        $nowTs,
+        $isCorrect,
+        $correctChoiceId,
+        $userAnswerLabel,
+        $correctAnswerLabel,
+        $aliases
+    ): array {
+        if ($operationId !== '') {
+            $innerReplay = quizite_lookup_receipt($tx, $operationId, $entityType, $resolvedItemId, $requestHash);
+            if ($innerReplay !== null) {
+                return $innerReplay;
+            }
+        }
+
+        $chk = $tx->prepare('SELECT status, mode, deadline_at FROM attempts WHERE id = :id LIMIT 1');
+        $chk->execute([':id' => $attemptId]);
+        $curAtt = $chk->fetch();
+        if ($curAtt === false || (string) $curAtt['status'] !== 'active') {
+            return [
+                'ok'         => false,
+                'httpStatus' => 409,
+                'code'       => 'ATTEMPT_CLOSED',
+                'serverNow'  => $now,
+                'error'      => 'This attempt is already closed.',
+            ];
+        }
+        if (quizite_is_attempt_expired($curAtt, $nowTs)) {
+            return [
+                'ok'         => false,
+                'httpStatus' => 409,
+                'code'       => 'ATTEMPT_EXPIRED',
+                'expired'    => true,
+                'needsAutoFinalize' => true,
+                'serverNow'  => $now,
+                'error'      => 'Exam time expired before this change arrived. Your previously confirmed answers have been finalized.',
+            ];
+        }
+
+        $existingStmt = $tx->prepare('SELECT * FROM attempt_responses WHERE attempt_item_id = :ai LIMIT 1');
+        $existingStmt->execute([':ai' => $resolvedItemId]);
+        $existingResp = $existingStmt->fetch();
+        $currentVersion = ($existingResp !== false) ? (int) $existingResp['version'] : 0;
+
+        if ($existingResp !== false && !empty($existingResp['is_locked'])) {
+            return [
+                'ok'         => false,
+                'httpStatus' => 409,
+                'code'       => 'RESPONSE_LOCKED',
+                'error'      => 'This practice answer is already checked and locked.',
+            ];
+        }
+
+        // Optimistic concurrency check: keep newer confirmed value intact on stale edit (B10/T17)
+        if ($hasExpectedVersion && $expectedVersion !== $currentVersion) {
+            $confirmedChoiceId = ($existingResp !== false && $existingResp['choice_id'] !== null)
+                ? (string) $existingResp['choice_id']
+                : null;
+            $confirmedChoiceText = ($confirmedChoiceId !== null && isset($choicesById[$confirmedChoiceId]))
+                ? (string) $choicesById[$confirmedChoiceId]['choice_text']
+                : null;
+            $confirmedDisplayOrd = ($confirmedChoiceId !== null && isset($choicesById[$confirmedChoiceId]))
+                ? (int) $choicesById[$confirmedChoiceId]['display_ordinal']
+                : null;
+            $confirmedTyped = ($existingResp !== false && $existingResp['typed_text'] !== null)
+                ? (string) $existingResp['typed_text']
+                : null;
+
+            return [
+                'ok'                => false,
+                'httpStatus'        => 409,
+                'code'              => 'STALE_VERSION',
+                'error'             => 'A newer confirmed answer was already saved in another tab or window. Review and choose which answer to keep.',
+                'attemptId'         => $attemptId,
+                'attemptItemId'     => $resolvedItemId,
+                'expectedVersion'   => $expectedVersion,
+                'confirmedVersion'  => $currentVersion,
+                'confirmedResponse' => [
+                    'type'          => $qType,
+                    'choiceId'      => $confirmedChoiceId,
+                    'selectedIndex' => $confirmedDisplayOrd,
+                    'choiceText'    => $confirmedChoiceText,
+                    'answerText'    => $confirmedTyped,
+                    'label'         => $qType === 'mcq' ? ($confirmedChoiceText ?? '(Blank)') : ($confirmedTyped ?? '(Blank)'),
+                    'savedAt'       => ($existingResp !== false) ? (string) $existingResp['saved_at'] : null,
+                ],
+                'serverNow'         => $now,
+                'deadlineAt'        => $attempt['deadline_at'] !== null ? (string) $attempt['deadline_at'] : null,
+                'remainingSeconds'  => quizite_remaining_seconds($attempt, $nowTs),
+            ];
+        }
+
+        $newVersion = $currentVersion + 1;
         if ($existingResp === false) {
-            $pdo->prepare(
+            $tx->prepare(
                 'INSERT INTO attempt_responses (attempt_item_id, choice_id, typed_text, version, is_locked, saved_at)
-                 VALUES (:ai, :cid, :txt, 1, :lk, :sa)'
+                 VALUES (:ai, :cid, :txt, :ver, :lk, :sa)'
             )->execute([
                 ':ai'  => $resolvedItemId,
                 ':cid' => $selectedChoiceId,
                 ':txt' => $typedTextToSave,
+                ':ver' => $newVersion,
                 ':lk'  => $lockFlag,
                 ':sa'  => $now,
             ]);
         } else {
-            $pdo->prepare(
+            $tx->prepare(
                 'UPDATE attempt_responses
-                 SET choice_id = :cid, typed_text = :txt, version = version + 1, is_locked = :lk, saved_at = :sa
+                 SET choice_id = :cid, typed_text = :txt, version = :ver, is_locked = :lk, saved_at = :sa
                  WHERE attempt_item_id = :ai'
             )->execute([
                 ':cid' => $selectedChoiceId,
                 ':txt' => $typedTextToSave,
+                ':ver' => $newVersion,
                 ':lk'  => $lockFlag,
                 ':sa'  => $now,
                 ':ai'  => $resolvedItemId,
             ]);
         }
 
-        $pdo->prepare('UPDATE attempts SET updated_at = :u WHERE id = :id')
+        $tx->prepare('UPDATE attempts SET updated_at = :u WHERE id = :id')
             ->execute([':u' => $now, ':id' => $attemptId]);
 
-        $pdo->commit();
-    } catch (Throwable $e) {
-        if ($pdo->inTransaction()) {
-            $pdo->rollBack();
+        $totStmt = $tx->prepare('SELECT COUNT(*) FROM attempt_items WHERE attempt_id = :aid');
+        $totStmt->execute([':aid' => $attemptId]);
+        $total = (int) $totStmt->fetchColumn();
+
+        $ansStmt = $tx->prepare(
+            'SELECT COUNT(*) FROM attempt_responses r
+             JOIN attempt_items ai ON ai.id = r.attempt_item_id
+             WHERE ai.attempt_id = :aid'
+        );
+        $ansStmt->execute([':aid' => $attemptId]);
+        $answeredCount = (int) $ansStmt->fetchColumn();
+
+        $flagStmt = $tx->prepare('SELECT COUNT(*) FROM attempt_items WHERE attempt_id = :aid AND is_flagged = 1');
+        $flagStmt->execute([':aid' => $attemptId]);
+        $flaggedCount = (int) $flagStmt->fetchColumn();
+
+        if ($isPractice) {
+            // Compute Practice running score inside same transaction for receipt accuracy
+            $score = quizite_count_correct_responses($tx, $attemptId);
+            $outcome = [
+                'ok'               => true,
+                'mode'             => 'practice',
+                'attemptId'        => $attemptId,
+                'attemptItemId'    => $resolvedItemId,
+                'questionId'       => $resolvedLegacyId,
+                'questionUid'      => (string) $item['question_uid'],
+                'saved'            => true,
+                'version'          => $newVersion,
+                'savedAt'          => $now,
+                'operationId'      => $operationId !== '' ? $operationId : null,
+                'replayed'         => false,
+                'isCorrect'        => $isCorrect,
+                'isLocked'         => true,
+                'selectedChoiceId' => $selectedChoiceId,
+                'correctChoiceId'  => $correctChoiceId,
+                'userAnswer'       => $userAnswerLabel,
+                'correctAnswer'    => $correctAnswerLabel,
+                'acceptedAliases'  => $aliases,
+                'rationale'        => (string) $item['rationale'],
+                'score'            => $score,
+                'total'            => $total,
+                'answeredCount'    => $answeredCount,
+                'blankCount'       => max(0, $total - $answeredCount),
+                'flaggedCount'     => $flaggedCount,
+                'serverNow'        => $now,
+            ];
+        } else {
+            // STRICT LIVE EXAM PRIVACY: omit isCorrect, correctChoiceId, correctAnswer, acceptedAliases, rationale, score, feedback (S10/S24/Q03/T30)
+            $outcome = [
+                'ok'               => true,
+                'mode'             => 'exam',
+                'attemptId'        => $attemptId,
+                'attemptItemId'    => $resolvedItemId,
+                'questionId'       => $resolvedLegacyId,
+                'questionUid'      => (string) $item['question_uid'],
+                'saved'            => true,
+                'isLocked'         => false,
+                'version'          => $newVersion,
+                'savedAt'          => $now,
+                'operationId'      => $operationId !== '' ? $operationId : null,
+                'replayed'         => false,
+                'selectedChoiceId' => $selectedChoiceId,
+                'userAnswer'       => $userAnswerLabel,
+                'total'            => $total,
+                'answeredCount'    => $answeredCount,
+                'blankCount'       => max(0, $total - $answeredCount),
+                'flaggedCount'     => $flaggedCount,
+                'serverNow'        => $now,
+                'deadlineAt'       => $attempt['deadline_at'] !== null ? (string) $attempt['deadline_at'] : null,
+                'remainingSeconds' => quizite_remaining_seconds($attempt, $nowTs),
+            ];
         }
-        throw $e;
+
+        if ($operationId !== '') {
+            quizite_store_receipt($tx, $operationId, $entityType, $resolvedItemId, $requestHash, $outcome, $now);
+        }
+
+        return $outcome;
+    });
+
+    if (!empty($txResult['needsAutoFinalize'])) {
+        unset($txResult['needsAutoFinalize']);
+        $finalized = quizite_finish_attempt($pdo, $attemptId, 0, 'expired');
+        $txResult['run'] = $finalized['run'] ?? null;
     }
 
-    // Recompute authoritative counts from persisted responses
-    $snapshot = quizite_load_attempt($pdo, $attemptId);
-    $score = (int) ($snapshot['score'] ?? 0);
-    $total = (int) ($snapshot['total'] ?? 0);
-    $answeredCount = (int) ($snapshot['answeredCount'] ?? 0);
-
-    return [
-        'ok'               => true,
-        'attemptId'        => $attemptId,
-        'attemptItemId'    => $resolvedItemId,
-        'questionId'       => $resolvedLegacyId,
-        'questionUid'      => (string) $item['question_uid'],
-        'isCorrect'        => $isCorrect,
-        'isLocked'         => ($lockFlag === 1),
-        'selectedChoiceId' => $selectedChoiceId,
-        'correctChoiceId'  => $correctChoiceId,
-        'userAnswer'       => $userAnswerLabel,
-        'correctAnswer'    => $correctAnswerLabel,
-        'acceptedAliases'  => $aliases,
-        'rationale'        => (string) $item['rationale'],
-        'score'            => $score,
-        'total'            => $total,
-        'answeredCount'    => $answeredCount,
-        'blankCount'       => max(0, $total - $answeredCount),
-    ];
+    return $txResult;
 }
 
 /**
- * Atomically compute and store one durable result per attempt (S12 / S13).
- * Reopening or finishing a closed attempt returns its existing stored result without duplication.
+ * Count confirmed correct responses for a Practice attempt inside an open DB connection/transaction.
+ */
+function quizite_count_correct_responses(PDO $pdo, string $attemptId): int
+{
+    $stmt = $pdo->prepare(
+        'SELECT ai.revision_id, r.q_type, r.correct_answer, r.aliases_json, r.case_sensitive,
+                resp.choice_id, resp.typed_text
+         FROM attempt_items ai
+         JOIN question_revisions r ON r.id = ai.revision_id
+         JOIN attempt_responses resp ON resp.attempt_item_id = ai.id
+         WHERE ai.attempt_id = :aid'
+    );
+    $stmt->execute([':aid' => $attemptId]);
+    $rows = $stmt->fetchAll();
+
+    $choiceCheck = $pdo->prepare('SELECT is_correct FROM question_choices WHERE id = :cid AND revision_id = :rid LIMIT 1');
+    $score = 0;
+
+    foreach ($rows as $row) {
+        if ($row['q_type'] === 'mcq') {
+            if ($row['choice_id'] === null) {
+                continue;
+            }
+            $choiceCheck->execute([':cid' => $row['choice_id'], ':rid' => $row['revision_id']]);
+            if ((int) $choiceCheck->fetchColumn() === 1) {
+                $score++;
+            }
+        } else {
+            $aliases = [];
+            if (!empty($row['aliases_json'])) {
+                $dec = json_decode((string) $row['aliases_json'], true);
+                if (is_array($dec)) {
+                    $aliases = array_values(array_map('strval', $dec));
+                }
+            }
+            if (quizite_evaluate_identification_answer(
+                (string) ($row['typed_text'] ?? ''),
+                (string) ($row['correct_answer'] ?? ''),
+                $aliases,
+                !empty($row['case_sensitive'])
+            )) {
+                $score++;
+            }
+        }
+    }
+
+    return $score;
+}
+
+/**
+ * Atomically compute and store one durable result per attempt (S12 / S13 / S14 / T12 / T14 / T19).
+ * - Checks operation_receipts first for idempotent replay.
+ * - Serializes concurrent manual finish & expiry races inside an immediate write transaction.
+ * - Reopening or finishing a closed attempt always returns the exact same stored result (resultId, totals, close time).
  *
  * @return array<string, mixed>
  */
@@ -796,37 +1445,73 @@ function quizite_finish_attempt(
     PDO $pdo,
     string $attemptId,
     int $secondsElapsed,
-    string $closeReason = 'manual'
+    string $closeReason = 'manual',
+    string $operationId = ''
 ): array {
-    $pdo->beginTransaction();
-    try {
-        $aStmt = $pdo->prepare('SELECT * FROM attempts WHERE id = :id LIMIT 1');
+    $operationId = trim($operationId);
+    $entityType = 'attempt_finish';
+    $requestHash = quizite_request_hash(['attemptId' => $attemptId]);
+
+    if ($operationId !== '') {
+        $replay = quizite_lookup_receipt($pdo, $operationId, $entityType, $attemptId, $requestHash);
+        if ($replay !== null) {
+            return $replay;
+        }
+    }
+
+    $nowTs = quizite_now_ts();
+
+    return quizite_with_write_tx($pdo, static function (PDO $tx) use (
+        $attemptId,
+        $secondsElapsed,
+        $closeReason,
+        $operationId,
+        $entityType,
+        $requestHash,
+        $nowTs
+    ): array {
+        if ($operationId !== '') {
+            $innerReplay = quizite_lookup_receipt($tx, $operationId, $entityType, $attemptId, $requestHash);
+            if ($innerReplay !== null) {
+                return $innerReplay;
+            }
+        }
+
+        $driver = (string) $tx->getAttribute(PDO::ATTR_DRIVER_NAME);
+        $lockSuffix = ($driver === 'mysql') ? ' FOR UPDATE' : '';
+        $aStmt = $tx->prepare("SELECT * FROM attempts WHERE id = :id LIMIT 1{$lockSuffix}");
         $aStmt->execute([':id' => $attemptId]);
         $attempt = $aStmt->fetch();
         if ($attempt === false) {
-            $pdo->rollBack();
             return ['ok' => false, 'httpStatus' => 404, 'error' => 'Attempt not found.'];
         }
 
-        // Idempotent: if result already stored, return it unchanged
-        $resStmt = $pdo->prepare('SELECT * FROM attempt_results WHERE attempt_id = :id LIMIT 1');
+        // Idempotent single-result guard: if result already exists, return it unchanged (S14/T14/T19)
+        $resStmt = $tx->prepare('SELECT * FROM attempt_results WHERE attempt_id = :id LIMIT 1');
         $resStmt->execute([':id' => $attemptId]);
         $existingResult = $resStmt->fetch();
         if ($existingResult !== false) {
-            $pdo->commit();
-            return [
-                'ok'   => true,
-                'run'  => quizite_format_result_record($attempt, $existingResult),
-                'runs' => quizite_list_all_results($pdo),
+            $formatted = quizite_format_result_record($attempt, $existingResult);
+            $outcome = [
+                'ok'            => true,
+                'alreadyClosed' => true,
+                'operationId'   => $operationId !== '' ? $operationId : null,
+                'replayed'      => false,
+                'run'           => $formatted,
             ];
+            if ($operationId !== '') {
+                quizite_store_receipt($tx, $operationId, $entityType, $attemptId, $requestHash, $outcome, quizite_iso_from_ts($nowTs));
+            }
+            return $outcome;
         }
 
-        $itemsStmt = $pdo->prepare(
+        $itemsStmt = $tx->prepare(
             'SELECT
                 ai.id AS attempt_item_id,
                 ai.ordinal,
                 ai.question_id AS question_uid,
                 ai.revision_id,
+                ai.is_flagged,
                 q.legacy_source_id,
                 r.revision_number,
                 r.topic,
@@ -849,7 +1534,7 @@ function quizite_finish_attempt(
         $itemsStmt->execute([':aid' => $attemptId]);
         $items = $itemsStmt->fetchAll();
 
-        $choiceStmt = $pdo->prepare(
+        $choiceStmt = $tx->prepare(
             'SELECT id, choice_text, is_correct FROM question_choices WHERE revision_id = :rid ORDER BY ordinal ASC'
         );
 
@@ -915,6 +1600,7 @@ function quizite_finish_attempt(
                 'revisionNumber' => (int) $row['revision_number'],
                 'topic'          => (string) $row['topic'],
                 'prompt'         => (string) $row['prompt'],
+                'isFlagged'      => !empty($row['is_flagged']),
                 'status'         => $status,
                 'userAnswer'     => $status === 'blank' ? '(Blank)' : $userText,
                 'correctAnswer'  => $correctText,
@@ -930,8 +1616,28 @@ function quizite_finish_attempt(
         $total = count($items);
         $accuracy = $total > 0 ? (int) round(($correctCount / $total) * 100) : 0;
         $cleanSweep = ($total > 0 && $correctCount === $total);
-        $closedAt = gmdate('c');
-        $elapsed = max(0, $secondsElapsed);
+
+        // Determine authoritative closeReason, closedAt, and secondsElapsed (S11/S12/S14)
+        $startedTs = quizite_parse_utc_ts((string) $attempt['started_at']) ?? $nowTs;
+        $deadlineTs = quizite_parse_utc_ts(isset($attempt['deadline_at']) ? (string) $attempt['deadline_at'] : null);
+
+        if ($attempt['mode'] === 'exam' && $deadlineTs !== null) {
+            if ($nowTs >= $deadlineTs || $closeReason === 'expired') {
+                $effectiveReason = 'expired';
+                $effectiveClosedTs = ($nowTs >= $deadlineTs) ? $deadlineTs : $nowTs;
+                $elapsed = max(0, $effectiveClosedTs - $startedTs);
+            } else {
+                $effectiveReason = 'manual';
+                $effectiveClosedTs = $nowTs;
+                $elapsed = max(0, min($deadlineTs - $startedTs, $nowTs - $startedTs));
+            }
+        } else {
+            $effectiveReason = 'manual';
+            $effectiveClosedTs = $nowTs;
+            $elapsed = max(0, $secondsElapsed > 0 ? $secondsElapsed : ($nowTs - $startedTs));
+        }
+
+        $closedAt = quizite_iso_from_ts($effectiveClosedTs);
 
         $policy = json_decode((string) $attempt['policy_json'], true);
         if (!is_array($policy)) {
@@ -947,7 +1653,7 @@ function quizite_finish_attempt(
             'items'      => $itemBreakdown,
         ];
 
-        $pdo->prepare(
+        $tx->prepare(
             'INSERT INTO attempt_results
                 (attempt_id, closed_at, close_reason, correct_count, wrong_count, blank_count, score_points, total_points, seconds_elapsed, summary_json)
              VALUES
@@ -955,7 +1661,7 @@ function quizite_finish_attempt(
         )->execute([
             ':aid' => $attemptId,
             ':cl'  => $closedAt,
-            ':cr'  => $closeReason,
+            ':cr'  => $effectiveReason,
             ':cc'  => $correctCount,
             ':wc'  => $wrongCount,
             ':bc'  => $blankCount,
@@ -965,25 +1671,27 @@ function quizite_finish_attempt(
             ':sj'  => json_encode($summaryPayload, JSON_UNESCAPED_UNICODE),
         ]);
 
-        $pdo->prepare("UPDATE attempts SET status = 'closed', updated_at = :u WHERE id = :id")
+        $tx->prepare("UPDATE attempts SET status = 'closed', updated_at = :u WHERE id = :id")
             ->execute([':u' => $closedAt, ':id' => $attemptId]);
 
         $resStmt->execute([':id' => $attemptId]);
         $storedResult = $resStmt->fetch();
+        $formatted = quizite_format_result_record($attempt, $storedResult);
 
-        $pdo->commit();
-
-        return [
-            'ok'   => true,
-            'run'  => quizite_format_result_record($attempt, $storedResult),
-            'runs' => quizite_list_all_results($pdo),
+        $outcome = [
+            'ok'            => true,
+            'alreadyClosed' => false,
+            'operationId'   => $operationId !== '' ? $operationId : null,
+            'replayed'      => false,
+            'run'           => $formatted,
         ];
-    } catch (Throwable $e) {
-        if ($pdo->inTransaction()) {
-            $pdo->rollBack();
+
+        if ($operationId !== '') {
+            quizite_store_receipt($tx, $operationId, $entityType, $attemptId, $requestHash, $outcome, quizite_iso_from_ts($nowTs));
         }
-        throw $e;
-    }
+
+        return $outcome;
+    });
 }
 
 /**
@@ -1005,8 +1713,11 @@ function quizite_format_result_record(array $attempt, array $result): array
         ? (int) $summary['accuracy']
         : ($total > 0 ? (int) round(($score / $total) * 100) : 0);
 
+    $attemptId = (string) $attempt['id'];
+
     return [
-        'attemptId'      => (string) $attempt['id'],
+        'resultId'       => 'res-' . $attemptId,
+        'attemptId'      => $attemptId,
         'bankId'         => (string) ($summary['bankId'] ?? $attempt['bank_id']),
         'mode'           => (string) $attempt['mode'],
         'topic'          => (string) ($summary['topic'] ?? $attempt['topic_filter']),
@@ -1048,20 +1759,17 @@ function quizite_list_all_results(PDO $pdo): array
 }
 
 /**
- * Clear stored closed attempts/results from the v1 database without touching banks or questions.
+ * Clear stored closed/abandoned attempts and results from the v1 database without touching banks or active attempts.
  */
 function quizite_clear_v1_results(PDO $pdo): bool
 {
-    $pdo->beginTransaction();
     try {
-        $pdo->exec('DELETE FROM attempt_results');
-        $pdo->exec("DELETE FROM attempts WHERE status = 'closed'");
-        $pdo->commit();
+        quizite_with_write_tx($pdo, static function (PDO $tx): void {
+            $tx->exec('DELETE FROM attempt_results');
+            $tx->exec("DELETE FROM attempts WHERE status IN ('closed', 'abandoned')");
+        });
         return true;
     } catch (Throwable $e) {
-        if ($pdo->inTransaction()) {
-            $pdo->rollBack();
-        }
         return false;
     }
 }

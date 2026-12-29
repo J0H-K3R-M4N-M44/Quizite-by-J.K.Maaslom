@@ -110,6 +110,7 @@
           ? data.error
           : `Request failed (${response.status})`;
       const err = new Error(message);
+      err.status = response.status;
       if (data && typeof data === "object") {
         err.data = data;
         err.code = data.code || null;
@@ -173,11 +174,17 @@
           { method: "GET", headers: { Accept: "application/json" } }
         );
       },
+      abandonAttempt(attemptId) {
+        return requestJson(ep.start, postOptions({ action: "abandon", attemptId }));
+      },
       startRun(payload) {
         return requestJson(ep.start, postOptions(payload), true);
       },
       gradeAnswer(payload) {
         return requestJson(ep.grade, postOptions(payload));
+      },
+      toggleFlag(payload) {
+        return requestJson(ep.grade, postOptions(Object.assign({}, payload, { action: "flag" })));
       },
       finishRun(payload) {
         return requestJson(ep.finish, postOptions(payload));
@@ -240,11 +247,17 @@
       getActiveAttempt(attemptId) {
         return invoke("getActiveAttempt", attemptId);
       },
+      abandonAttempt(attemptId) {
+        return invoke("abandonAttempt", attemptId);
+      },
       startRun(payload) {
         return invoke("startRun", payload);
       },
       gradeAnswer(payload) {
         return invoke("gradeAnswer", payload);
+      },
+      toggleFlag(payload) {
+        return invoke("toggleFlag", payload);
       },
       finishRun(payload) {
         return invoke("finishRun", payload);

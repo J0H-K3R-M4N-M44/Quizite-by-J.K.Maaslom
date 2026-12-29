@@ -22,6 +22,7 @@ document.addEventListener("DOMContentLoaded", () => {
     score: 0,
     total: 0,
     answeredCount: 0,
+    flaggedCount: 0,
     selectedOptionIndex: null,
     selectedChoiceId: null,
     isSubmitting: false,
@@ -30,8 +31,17 @@ document.addEventListener("DOMContentLoaded", () => {
     examSecondsPerQuestion: DEFAULT_EXAM_SECONDS_PER_QUESTION,
     secondsElapsed: 0,
     remainingSeconds: 0,
+    deadlineAt: null,
+    examTotalSeconds: null,
+    serverClockOffsetMs: 0,
+    lastTimerMilestone: null,
     timerId: null,
     isAutoSubmitting: false,
+    navFilter: "all",
+    resumableAttempt: null,
+    pendingSave: null,
+    staleConflict: null,
+    finishOperationId: null,
     pastRuns: [],
     pendingStartRequest: null,
     // Library & Editor state
@@ -44,6 +54,13 @@ document.addEventListener("DOMContentLoaded", () => {
     editorCorrectIndex: 0,
     lastFocusedBeforeModal: null
   };
+
+  function createOperationId(prefix = "op") {
+    if (window.crypto && typeof window.crypto.randomUUID === "function") {
+      return `${prefix}-${window.crypto.randomUUID()}`;
+    }
+    return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  }
 
   // Shell & Sidebar
   const appShell = document.getElementById("app-shell");
@@ -65,6 +82,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const statMode = document.getElementById("stat-mode");
   const statProgress = document.getElementById("stat-progress");
   const statScore = document.getElementById("stat-score");
+  const statFlagged = document.getElementById("stat-flagged");
   const statTimer = document.getElementById("stat-timer");
   const timerBanner = document.getElementById("timer-banner");
   const timerBannerText = document.getElementById("timer-banner-text");
@@ -74,6 +92,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const resumeActiveBanner = document.getElementById("resume-active-banner");
   const resumeActiveDetails = document.getElementById("resume-active-details");
   const resumeActiveBtn = document.getElementById("resume-active-btn");
+  const abandonActiveBtn = document.getElementById("abandon-active-btn");
   const setupBankSelect = document.getElementById("setup-bank-select");
   const setupTypeSelect = document.getElementById("setup-type-select");
   const setupCountSelect = document.getElementById("setup-count-select");
@@ -138,10 +157,19 @@ document.addEventListener("DOMContentLoaded", () => {
   };
 
   // Active Stage
+  const navFilterBar = document.getElementById("nav-filter-bar");
   const itemNavigator = document.getElementById("item-navigator");
   const qTopic = document.getElementById("q-topic");
   const qType = document.getElementById("q-type");
   const qLockedBadge = document.getElementById("q-locked-badge");
+  const flagQuestionBtn = document.getElementById("flag-question-btn");
+  const saveStatusBar = document.getElementById("save-status-bar");
+  const saveStatusText = document.getElementById("save-status-text");
+  const retrySaveBtn = document.getElementById("retry-save-btn");
+  const conflictBanner = document.getElementById("conflict-banner");
+  const conflictDetails = document.getElementById("conflict-details");
+  const conflictKeepConfirmedBtn = document.getElementById("conflict-keep-confirmed-btn");
+  const conflictOverwriteBtn = document.getElementById("conflict-overwrite-btn");
   const qPrompt = document.getElementById("q-prompt");
   const optionsContainer = document.getElementById("options-container");
   const identificationContainer = document.getElementById("identification-container");
@@ -153,6 +181,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const confirmEditBtn = document.getElementById("confirm-edit-btn");
   const answerForm = document.getElementById("answer-form");
   const submitAnswerBtn = document.getElementById("submit-answer-btn");
+  const prevQuestionBtn = document.getElementById("prev-question-btn");
   const skipQuestionBtn = document.getElementById("skip-question-btn");
   const finishEarlyBtn = document.getElementById("finish-early-btn");
   const feedbackDrawer = document.getElementById("feedback-drawer");
@@ -160,6 +189,11 @@ document.addEventListener("DOMContentLoaded", () => {
   const feedbackCorrectAnswer = document.getElementById("feedback-correct-answer");
   const feedbackRationale = document.getElementById("feedback-rationale");
   const nextQuestionBtn = document.getElementById("next-question-btn");
+
+  // Summary
+  const summaryEyebrow = document.getElementById("summary-eyebrow");
+  const summaryExpiredBanner = document.getElementById("summary-expired-banner");
+  const summaryExpiredText = document.getElementById("summary-expired-text");
 
   // History
   const historyList = document.getElementById("history-list");
@@ -185,6 +219,10 @@ document.addEventListener("DOMContentLoaded", () => {
   const finishCancelBtn = document.getElementById("finish-cancel-btn");
   const finishConfirmBtn = document.getElementById("finish-confirm-btn");
 
+  const abandonModal = document.getElementById("abandon-modal");
+  const abandonCancelBtn = document.getElementById("abandon-cancel-btn");
+  const abandonConfirmBtn = document.getElementById("abandon-confirm-btn");
+
   // Init runtime notices
   if (runtimeModeNotice && capabilities.notice) {
     runtimeModeNotice.textContent = capabilities.notice;
@@ -205,7 +243,11 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function isAnyModalOpen() {
-    return !previewModal.classList.contains("is-hidden") || !finishModal.classList.contains("is-hidden");
+    return (
+      !previewModal.classList.contains("is-hidden") ||
+      !finishModal.classList.contains("is-hidden") ||
+      !abandonModal.classList.contains("is-hidden")
+    );
   }
 
   function setDrawerOpen(isOpen) {
@@ -241,6 +283,7 @@ document.addEventListener("DOMContentLoaded", () => {
       loadLibraryBanks();
     } else if (viewName === "hero") {
       refreshEligibilityCount();
+      checkForActiveAttempt();
     }
 
     const activePanel = views[viewName];
@@ -1018,7 +1061,7 @@ document.addEventListener("DOMContentLoaded", () => {
   previewDoneBtn.addEventListener("click", closePreviewModal);
 
   // ---------------------------------------------------------------------------
-  // Timers & Active Study Stage (B08 / B09)
+  // Timers & Active Study Stage (B08–B12)
   // ---------------------------------------------------------------------------
 
   function formatTime(totalSeconds) {
@@ -1040,10 +1083,34 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  function syncServerClock(serverNowIso) {
+    if (!serverNowIso) return;
+    const serverMs = Date.parse(serverNowIso);
+    if (Number.isFinite(serverMs)) {
+      state.serverClockOffsetMs = serverMs - Date.now();
+    }
+  }
+
+  function computeServerNowMs() {
+    return Date.now() + (Number.isFinite(state.serverClockOffsetMs) ? state.serverClockOffsetMs : 0);
+  }
+
+  function computeExamRemainingSeconds() {
+    if (state.mode !== "exam" || !state.deadlineAt) {
+      return Math.max(0, state.remainingSeconds);
+    }
+    const deadlineMs = Date.parse(state.deadlineAt);
+    if (!Number.isFinite(deadlineMs)) {
+      return Math.max(0, state.remainingSeconds);
+    }
+    return Math.max(0, Math.floor((deadlineMs - computeServerNowMs()) / 1000));
+  }
+
   function resetTimerStyles() {
     statTimer.classList.remove("is-warning", "is-critical");
     timerBanner.classList.add("is-hidden");
     timerBanner.classList.remove("is-critical");
+    state.lastTimerMilestone = null;
   }
 
   function updateExamTimerVisuals() {
@@ -1053,21 +1120,57 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
-    statTimer.textContent = `Left ${formatTime(state.remainingSeconds)}`;
-    if (state.remainingSeconds <= 5) {
+    const rem = computeExamRemainingSeconds();
+    state.remainingSeconds = rem;
+    if (state.examTotalSeconds) {
+      state.secondsElapsed = Math.max(0, state.examTotalSeconds - rem);
+    }
+    statTimer.textContent = `Left ${formatTime(rem)}`;
+
+    // Announce only milestone warnings to screen readers so ticks never drown out the question (T29)
+    if (rem <= 5) {
       statTimer.classList.remove("is-warning");
       statTimer.classList.add("is-critical");
       timerBanner.classList.remove("is-hidden");
       timerBanner.classList.add("is-critical");
-      timerBannerText.textContent = `Final seconds: ${state.remainingSeconds}s remaining before auto-submit!`;
-    } else if (state.remainingSeconds <= EXAM_WARNING_THRESHOLD_SEC) {
+      if (state.lastTimerMilestone !== "5s") {
+        state.lastTimerMilestone = "5s";
+        timerBannerText.textContent = `Final seconds: ${rem}s remaining before auto-submit.`;
+      }
+    } else if (rem <= EXAM_WARNING_THRESHOLD_SEC) {
       statTimer.classList.remove("is-critical");
       statTimer.classList.add("is-warning");
       timerBanner.classList.remove("is-hidden");
       timerBanner.classList.remove("is-critical");
-      timerBannerText.textContent = `Time warning: ${state.remainingSeconds}s remaining in Exam Simulation.`;
+      if (state.lastTimerMilestone !== "15s") {
+        state.lastTimerMilestone = "15s";
+        timerBannerText.textContent = `Time warning: ${rem}s remaining in Exam Simulation.`;
+      }
+    } else if (rem <= 60) {
+      statTimer.classList.remove("is-critical");
+      statTimer.classList.add("is-warning");
+      timerBanner.classList.remove("is-hidden");
+      timerBanner.classList.remove("is-critical");
+      if (state.lastTimerMilestone !== "60s") {
+        state.lastTimerMilestone = "60s";
+        timerBannerText.textContent = "One minute remaining in Exam Simulation.";
+      }
     } else {
       resetTimerStyles();
+    }
+  }
+
+  function checkExamExpiryTick() {
+    if (state.mode !== "exam" || !state.attemptId) return;
+    updateExamTimerVisuals();
+    if (state.remainingSeconds <= 0 && !state.isAutoSubmitting) {
+      state.isAutoSubmitting = true;
+      stopTimer();
+      // Expiry overrides any open Finish/Abandon confirmation modal (S12 / T12)
+      finishModal.classList.add("is-hidden");
+      abandonModal.classList.add("is-hidden");
+      conflictBanner.classList.add("is-hidden");
+      finalizeSession({ autoSubmitted: true });
     }
   }
 
@@ -1078,22 +1181,14 @@ document.addEventListener("DOMContentLoaded", () => {
     state.isAutoSubmitting = false;
 
     if (state.mode === "exam") {
-      const perQuestion = Number(state.examSecondsPerQuestion) || DEFAULT_EXAM_SECONDS_PER_QUESTION;
-      state.remainingSeconds = Math.max(15, questionCount * perQuestion - state.secondsElapsed);
-      updateExamTimerVisuals();
-
-      state.timerId = setInterval(() => {
-        state.secondsElapsed += 1;
-        state.remainingSeconds = Math.max(0, state.remainingSeconds - 1);
-        updateExamTimerVisuals();
-
-        if (state.remainingSeconds <= 0 && !state.isAutoSubmitting) {
-          state.isAutoSubmitting = true;
-          stopTimer();
-          closeFinishModal();
-          finalizeSession({ autoSubmitted: true });
-        }
-      }, 1000);
+      if (!state.deadlineAt) {
+        const perQuestion = Number(state.examSecondsPerQuestion) || DEFAULT_EXAM_SECONDS_PER_QUESTION;
+        const totalSecs = Math.max(15, questionCount * perQuestion);
+        state.examTotalSeconds = totalSecs;
+        state.deadlineAt = new Date(computeServerNowMs() + Math.max(0, totalSecs - state.secondsElapsed) * 1000).toISOString();
+      }
+      checkExamExpiryTick();
+      state.timerId = setInterval(checkExamExpiryTick, 1000);
     } else {
       state.remainingSeconds = 0;
       statTimer.textContent = formatTime(state.secondsElapsed);
@@ -1111,10 +1206,62 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && state.mode === "exam" && state.attemptId) {
+      checkExamExpiryTick();
+    }
+  });
+
+  // Save Status & Stale Conflict UI Helpers (B10 / S15 / T15 / T17 / T29)
+  function hideSaveStatus() {
+    saveStatusBar.classList.add("is-hidden");
+    saveStatusBar.classList.remove("is-saved", "is-failed");
+    retrySaveBtn.classList.add("is-hidden");
+    saveStatusText.textContent = "";
+  }
+
+  function setSaveStatus(kind, message, showRetry = false) {
+    saveStatusBar.classList.remove("is-hidden", "is-saved", "is-failed");
+    if (kind === "saved") saveStatusBar.classList.add("is-saved");
+    if (kind === "failed") saveStatusBar.classList.add("is-failed");
+    saveStatusText.textContent = message;
+    retrySaveBtn.classList.toggle("is-hidden", !showRetry);
+  }
+
+  function clearConflictBanner() {
+    state.staleConflict = null;
+    conflictBanner.classList.add("is-hidden");
+    conflictDetails.textContent = "";
+  }
+
+  function showConflictBanner(conflict) {
+    state.staleConflict = conflict;
+    const confirmedLabel = conflict.confirmedResponse?.label || "(Blank)";
+    conflictDetails.textContent =
+      `Confirmed in another tab (v${conflict.confirmedVersion}): "${confirmedLabel}". ` +
+      `Your unsaved draft: "${conflict.draftLabel}". Choose which answer to keep.`;
+    conflictBanner.classList.remove("is-hidden");
+  }
+
+  function getConfirmedLabelForQuestion(q) {
+    if (!q || !q.isAnswered) return "(Blank)";
+    if (q.type === "mcq") {
+      const match = (q.choices || []).find((c) => c.id === q.selectedChoiceId);
+      if (match) return match.text;
+      if (typeof q.selectedIndex === "number" && q.options && q.options[q.selectedIndex]) {
+        return q.options[q.selectedIndex];
+      }
+      return "(Saved choice)";
+    }
+    return q.answerText || "(Blank)";
+  }
+
   function hydrateAttemptIntoState(data) {
     if (data.preferences) {
       applyPreferencesToUi(data.preferences);
     }
+    syncServerClock(data.serverNow);
+
     state.attemptId = data.attemptId || null;
     state.mode = data.mode || "practice";
     state.bankId = data.bankId || "sp301";
@@ -1122,12 +1269,20 @@ document.addEventListener("DOMContentLoaded", () => {
     state.type = data.type || "all";
     state.quickReview = Boolean(data.quickReview);
     state.questions = Array.isArray(data.questions) ? data.questions : [];
-    state.score = Number(data.score || 0);
+    state.score = state.mode === "exam" ? 0 : Number(data.score || 0);
     state.total = Number(data.total || state.questions.length);
     state.answeredCount = Number(data.answeredCount || 0);
+    state.flaggedCount = Number(data.flaggedCount ?? state.questions.filter((q) => q.isFlagged).length);
+    state.deadlineAt = data.deadlineAt || null;
+    state.examTotalSeconds = data.examTotalSeconds ? Number(data.examTotalSeconds) : null;
+    state.remainingSeconds = typeof data.remainingSeconds === "number" ? data.remainingSeconds : 0;
+    state.navFilter = "all";
+    state.pendingSave = null;
+    state.staleConflict = null;
+    state.finishOperationId = createOperationId("fin");
+    state.resumableAttempt = null;
     state.isSubmitting = false;
 
-    // Focus first unanswered item (or item 0 if all answered)
     const firstUnanswered = state.questions.findIndex((q) => !q.isAnswered);
     state.currentIndex = firstUnanswered >= 0 ? firstUnanswered : 0;
 
@@ -1139,10 +1294,12 @@ document.addEventListener("DOMContentLoaded", () => {
     statMode.textContent = state.topic === "missed" ? `Mode: ${modeText} (Missed)` : `Mode: ${modeText}`;
 
     const initialElapsed = data.startedAt
-      ? Math.max(0, Math.floor((Date.now() - new Date(data.startedAt).getTime()) / 1000))
+      ? Math.max(0, Math.floor((computeServerNowMs() - Date.parse(data.startedAt)) / 1000))
       : 0;
 
     resumeActiveBanner.classList.add("is-hidden");
+    hideSaveStatus();
+    clearConflictBanner();
     updateTopStats();
     startTimer(state.total, Number.isFinite(initialElapsed) ? initialElapsed : 0);
     switchView("stage");
@@ -1188,27 +1345,125 @@ document.addEventListener("DOMContentLoaded", () => {
   async function checkForActiveAttempt() {
     try {
       const res = await client.getActiveAttempt();
+      if (res && res.ok && res.expiredAttempt && res.expiredAttempt.run) {
+        // Exam expired while page was closed: open single finalized result directly (S16 / T19)
+        state.resumableAttempt = null;
+        resumeActiveBanner.classList.add("is-hidden");
+        await loadPastRuns();
+        renderSummaryResult(res.expiredAttempt.run, { autoExpiredOnReopen: true });
+        return;
+      }
       if (res && res.ok && res.activeAttempt && res.activeAttempt.status === "active") {
         const a = res.activeAttempt;
-        resumeActiveDetails.textContent = `${a.mode === "exam" ? "Exam Sim" : "Practice"} • ${a.answeredCount} / ${a.total} answered (exact frozen selection & shuffled order preserved)`;
+        state.resumableAttempt = a;
+        const flagInfo = a.flaggedCount ? ` • ${a.flaggedCount} flagged` : "";
+        const deadlineInfo =
+          a.mode === "exam" && typeof a.remainingSeconds === "number"
+            ? ` • ${formatTime(a.remainingSeconds)} left (fixed deadline)`
+            : "";
+        resumeActiveDetails.textContent =
+          `${a.mode === "exam" ? "Exam Sim" : "Practice"} • ${a.answeredCount} / ${a.total} confirmed${flagInfo}${deadlineInfo}`;
         resumeActiveBanner.classList.remove("is-hidden");
         resumeActiveBtn.onclick = () => hydrateAttemptIntoState(a);
+      } else {
+        state.resumableAttempt = null;
+        resumeActiveBanner.classList.add("is-hidden");
       }
     } catch {
       // Ignore offline/unavailable active attempt check
     }
   }
 
+  // Guarded "Start Over" Modal (S16 / T18 — Cancel preserves active progress)
+  function openAbandonModal(triggerEl) {
+    state.lastFocusedBeforeModal = triggerEl || document.activeElement;
+    abandonModal.classList.remove("is-hidden");
+    abandonCancelBtn.focus();
+  }
+
+  function closeAbandonModal() {
+    abandonModal.classList.add("is-hidden");
+    if (state.lastFocusedBeforeModal && typeof state.lastFocusedBeforeModal.focus === "function") {
+      state.lastFocusedBeforeModal.focus();
+    }
+  }
+
+  abandonActiveBtn.addEventListener("click", () => {
+    if (!state.resumableAttempt) return;
+    openAbandonModal(abandonActiveBtn);
+  });
+  abandonCancelBtn.addEventListener("click", closeAbandonModal);
+  abandonConfirmBtn.addEventListener("click", async () => {
+    abandonModal.classList.add("is-hidden");
+    const targetId = state.resumableAttempt?.attemptId;
+    if (!targetId) return;
+    try {
+      const res = await client.abandonAttempt(targetId);
+      state.resumableAttempt = null;
+      resumeActiveBanner.classList.add("is-hidden");
+      if (res && res.expired && res.run) {
+        await loadPastRuns();
+        renderSummaryResult(res.run, { autoExpiredOnReopen: true });
+      }
+    } catch (err) {
+      alert(`Could not discard session: ${err.message}`);
+    }
+  });
+
   function updateTopStats() {
     const total = state.total || state.questions.length;
     const current = total > 0 ? Math.min(state.currentIndex + 1, total) : 0;
+    const isExam = state.mode === "exam";
     statProgress.textContent = `Item ${current} / ${total}`;
-    statScore.textContent = `Score: ${state.score}`;
+
+    // Strict live Exam privacy: hide running score during active Exam (S10 / S24 / T10 / T30)
+    statScore.classList.toggle("is-hidden", isExam);
+    statFlagged.classList.toggle("is-hidden", !isExam);
+    if (!isExam) {
+      statScore.textContent = `Score: ${state.score}`;
+    } else {
+      statFlagged.textContent = `Flagged: ${state.flaggedCount}`;
+    }
   }
 
+  function updateNavFilterButtons() {
+    const isExam = state.mode === "exam";
+    navFilterBar.classList.toggle("is-hidden", !isExam);
+    if (!isExam) return;
+
+    const total = state.questions.length;
+    const unanswered = state.questions.filter((q) => !q.isAnswered).length;
+    const flagged = state.questions.filter((q) => q.isFlagged).length;
+
+    navFilterBar.querySelectorAll(".nav-filter-btn").forEach((btn) => {
+      const filter = btn.dataset.navFilter;
+      const active = filter === state.navFilter;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
+      if (filter === "all") btn.textContent = `All (${total})`;
+      if (filter === "unanswered") btn.textContent = `Unanswered (${unanswered})`;
+      if (filter === "flagged") btn.textContent = `Flagged ⚑ (${flagged})`;
+    });
+  }
+
+  navFilterBar.addEventListener("click", (event) => {
+    const btn = event.target.closest(".nav-filter-btn");
+    if (!btn) return;
+    state.navFilter = btn.dataset.navFilter || "all";
+    renderItemNavigator();
+  });
+
   function renderItemNavigator() {
+    updateNavFilterButtons();
     itemNavigator.replaceChildren();
+    const isExam = state.mode === "exam";
+
     state.questions.forEach((q, idx) => {
+      if (isExam) {
+        if (state.navFilter === "unanswered" && q.isAnswered) return;
+        if (state.navFilter === "flagged" && !q.isFlagged) return;
+      }
+
       const pill = document.createElement("button");
       pill.type = "button";
       pill.className = "nav-pill";
@@ -1217,7 +1472,7 @@ document.addEventListener("DOMContentLoaded", () => {
         pill.classList.add("is-current");
         pill.setAttribute("aria-current", "step");
       }
-      if (q.feedback) {
+      if (!isExam && q.feedback) {
         if (q.feedback.isCorrect) {
           pill.classList.add("is-correct");
           stateWord = "Correct";
@@ -1227,10 +1482,14 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       } else if (q.isAnswered) {
         pill.classList.add("is-answered");
-        stateWord = "Answered";
+        stateWord = "Saved";
+      }
+      if (q.isFlagged) {
+        pill.classList.add("is-flagged");
+        stateWord += ", Flagged";
       }
 
-      pill.textContent = String(idx + 1);
+      pill.textContent = q.isFlagged ? `${idx + 1} ⚑` : String(idx + 1);
       pill.setAttribute("aria-label", `Question ${idx + 1}: ${stateWord}`);
       pill.addEventListener("click", () => {
         state.currentIndex = idx;
@@ -1240,16 +1499,39 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  function renderFlagButton(q) {
+    const flagged = Boolean(q && q.isFlagged);
+    flagQuestionBtn.classList.toggle("is-flagged", flagged);
+    flagQuestionBtn.setAttribute("aria-pressed", String(flagged));
+    flagQuestionBtn.textContent = flagged ? "⚑ Flagged" : "⚑ Flag for Review";
+  }
+
   function renderQuestion() {
     const q = state.questions[state.currentIndex];
     if (!q) return;
 
-    state.selectedOptionIndex = typeof q.selectedIndex === "number" ? q.selectedIndex : null;
-    state.selectedChoiceId = q.selectedChoiceId || null;
+    const isExam = state.mode === "exam";
+    const pendingForThisItem =
+      state.pendingSave && state.pendingSave.attemptItemId === q.attemptItemId ? state.pendingSave : null;
+    const conflictForThisItem =
+      state.staleConflict && state.staleConflict.attemptItemId === q.attemptItemId ? state.staleConflict : null;
+
+    if (pendingForThisItem) {
+      state.selectedOptionIndex = pendingForThisItem.draftIndex;
+      state.selectedChoiceId = pendingForThisItem.draftChoiceId;
+    } else if (conflictForThisItem) {
+      state.selectedOptionIndex = conflictForThisItem.draftIndex;
+      state.selectedChoiceId = conflictForThisItem.draftChoiceId;
+    } else {
+      state.selectedOptionIndex = typeof q.selectedIndex === "number" ? q.selectedIndex : null;
+      state.selectedChoiceId = q.selectedChoiceId || null;
+    }
+
     state.isSubmitting = false;
     state.awaitingIdConfirmation = false;
 
     renderItemNavigator();
+    renderFlagButton(q);
 
     qTopic.textContent = q.topic || "General";
     qType.textContent = q.type === "mcq" ? "Multiple Choice" : "Identification";
@@ -1260,19 +1542,52 @@ document.addEventListener("DOMContentLoaded", () => {
     feedbackDrawer.classList.add("is-hidden");
     feedbackDrawer.classList.remove("is-wrong");
 
+    if (conflictForThisItem) {
+      showConflictBanner(conflictForThisItem);
+    } else {
+      conflictBanner.classList.add("is-hidden");
+    }
+
+    if (pendingForThisItem) {
+      const prevLabel = getConfirmedLabelForQuestion(q);
+      setSaveStatus(
+        "failed",
+        `Answer not saved (${pendingForThisItem.errorMessage || "local service unreachable"}). ` +
+          `Your draft is retained; confirmed value remains: ${prevLabel}.`,
+        true
+      );
+    } else if (q.isAnswered) {
+      const revLabel = q.responseVersion ? ` (v${q.responseVersion})` : "";
+      setSaveStatus("saved", `Saved locally${revLabel}`, false);
+    } else {
+      hideSaveStatus();
+    }
+
     const locked = Boolean(q.isLocked);
     submitAnswerBtn.classList.toggle("is-hidden", locked);
     submitAnswerBtn.disabled = locked;
-    submitAnswerBtn.textContent = state.mode === "exam" ? "Submit Answer" : "Check Answer";
+    submitAnswerBtn.textContent = isExam
+      ? q.isAnswered
+        ? "Update Saved Answer"
+        : "Save Answer"
+      : "Check Answer";
+
+    prevQuestionBtn.classList.toggle("is-hidden", !isExam || state.currentIndex === 0);
+    skipQuestionBtn.textContent = isExam
+      ? state.currentIndex + 1 < state.questions.length
+        ? "Next →"
+        : "Review Unanswered"
+      : "Skip for Now";
 
     if (q.type === "mcq") {
       optionsContainer.classList.remove("is-hidden");
       identificationContainer.classList.add("is-hidden");
       optionsContainer.replaceChildren();
 
-      const choices = Array.isArray(q.choices) && q.choices.length > 0
-        ? q.choices
-        : (q.options || []).map((text, idx) => ({ id: null, text, idx }));
+      const choices =
+        Array.isArray(q.choices) && q.choices.length > 0
+          ? q.choices
+          : (q.options || []).map((text, idx) => ({ id: null, text, idx }));
 
       choices.forEach((choice, idx) => {
         const btn = document.createElement("button");
@@ -1282,12 +1597,14 @@ document.addEventListener("DOMContentLoaded", () => {
         if (choice.id) btn.dataset.choiceId = choice.id;
         btn.disabled = locked;
 
-        const isSelected = (choice.id && choice.id === state.selectedChoiceId) || idx === state.selectedOptionIndex;
+        const isSelected =
+          (choice.id && choice.id === state.selectedChoiceId) || idx === state.selectedOptionIndex;
         btn.setAttribute("role", "radio");
         btn.setAttribute("aria-checked", String(Boolean(isSelected)));
         if (isSelected) btn.classList.add("is-selected");
 
-        if (locked && q.feedback) {
+        // Never highlight keys in Exam mode (S10 / S24)
+        if (!isExam && locked && q.feedback) {
           const isRightChoice =
             (choice.id && choice.id === q.feedback.correctChoiceId) ||
             choice.text === q.feedback.correctAnswer;
@@ -1314,7 +1631,12 @@ document.addEventListener("DOMContentLoaded", () => {
     } else {
       optionsContainer.classList.add("is-hidden");
       identificationContainer.classList.remove("is-hidden");
-      identificationInput.value = q.answerText || "";
+      const draftVal = pendingForThisItem
+        ? pendingForThisItem.draftText
+        : conflictForThisItem
+          ? conflictForThisItem.draftText
+          : q.answerText || "";
+      identificationInput.value = draftVal || "";
       identificationInput.disabled = locked;
       idRuleHint.textContent = q.caseSensitive
         ? "Strict case-sensitive matching (exact capitalization required unless an alias matches)"
@@ -1322,7 +1644,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!locked) identificationInput.focus();
     }
 
-    if (locked && q.feedback) {
+    if (!isExam && locked && q.feedback) {
       showFeedbackDrawer(q.feedback);
     }
 
@@ -1342,6 +1664,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function showFeedbackDrawer(fb) {
+    if (state.mode === "exam") return;
     if (fb.isCorrect) {
       feedbackStatus.textContent = "✓ Correct (Locked)";
       feedbackDrawer.classList.remove("is-wrong");
@@ -1349,12 +1672,88 @@ document.addEventListener("DOMContentLoaded", () => {
       feedbackStatus.textContent = "✕ Incorrect (Locked)";
       feedbackDrawer.classList.add("is-wrong");
     }
-    const aliasText = Array.isArray(fb.acceptedAliases) && fb.acceptedAliases.length > 0
-      ? ` (Aliases: ${fb.acceptedAliases.join(", ")})`
-      : "";
+    const aliasText =
+      Array.isArray(fb.acceptedAliases) && fb.acceptedAliases.length > 0
+        ? ` (Aliases: ${fb.acceptedAliases.join(", ")})`
+        : "";
     feedbackCorrectAnswer.textContent = `Answer: ${fb.correctAnswer || ""}${aliasText}`;
     feedbackRationale.textContent = fb.rationale || "";
     feedbackDrawer.classList.remove("is-hidden");
+  }
+
+  flagQuestionBtn.addEventListener("click", async () => {
+    const q = state.questions[state.currentIndex];
+    if (!q || !state.attemptId) return;
+    const nextFlag = !q.isFlagged;
+    flagQuestionBtn.disabled = true;
+    try {
+      const res = await client.toggleFlag({
+        attemptId: state.attemptId,
+        attemptItemId: q.attemptItemId,
+        questionId: q.id,
+        isFlagged: nextFlag,
+        operationId: createOperationId("flg")
+      });
+      syncServerClock(res.serverNow);
+      q.isFlagged = Boolean(res.isFlagged);
+      state.flaggedCount = Number(res.flaggedCount ?? state.questions.filter((item) => item.isFlagged).length);
+      renderFlagButton(q);
+      renderItemNavigator();
+      updateTopStats();
+    } catch (error) {
+      if ((error.code === "ATTEMPT_EXPIRED" || error.code === "ATTEMPT_CLOSED") && error.data?.run) {
+        handleServerClosedError(error.data.run, error.code === "ATTEMPT_EXPIRED");
+        return;
+      }
+      setSaveStatus("failed", `Flag not saved (${error.message}). Try again.`, false);
+    } finally {
+      flagQuestionBtn.disabled = false;
+    }
+  });
+
+  function buildAnswerSubmitPayload(q, override = {}) {
+    const opId = override.operationId || createOperationId("ans");
+    const expectedVersion =
+      typeof override.expectedVersion === "number"
+        ? override.expectedVersion
+        : Number(q.responseVersion || 0);
+
+    if (q.type === "mcq") {
+      const chosenObj = (q.choices || []).find((c, i) =>
+        state.selectedChoiceId ? c.id === state.selectedChoiceId : i === state.selectedOptionIndex
+      );
+      return {
+        payload: {
+          attemptId: state.attemptId,
+          attemptItemId: q.attemptItemId,
+          questionId: q.id,
+          choiceId: state.selectedChoiceId,
+          selectedIndex: state.selectedOptionIndex,
+          expectedVersion,
+          operationId: opId
+        },
+        draftLabel: chosenObj ? chosenObj.text : "(Selected option)",
+        draftIndex: state.selectedOptionIndex,
+        draftChoiceId: state.selectedChoiceId,
+        draftText: null
+      };
+    }
+
+    const rawValue = identificationInput.value.trim();
+    return {
+      payload: {
+        attemptId: state.attemptId,
+        attemptItemId: q.attemptItemId,
+        questionId: q.id,
+        answerText: rawValue,
+        expectedVersion,
+        operationId: opId
+      },
+      draftLabel: rawValue,
+      draftIndex: null,
+      draftChoiceId: null,
+      draftText: rawValue
+    };
   }
 
   answerForm.addEventListener("submit", (event) => {
@@ -1364,32 +1763,24 @@ document.addEventListener("DOMContentLoaded", () => {
 
     if (q.type === "mcq") {
       if (state.selectedOptionIndex === null) return;
-      submitGradeRequest({
-        attemptId: state.attemptId,
-        attemptItemId: q.attemptItemId,
-        questionId: q.id,
-        choiceId: state.selectedChoiceId,
-        selectedIndex: state.selectedOptionIndex
-      });
+      const built = buildAnswerSubmitPayload(q);
+      submitGradeRequest(built);
     } else {
       const rawValue = identificationInput.value.trim();
       if (!rawValue) {
         identificationInput.focus();
         return;
       }
-      if (state.confirmIdentification && !state.awaitingIdConfirmation) {
+      // Practice mode locks immediately, so confirm typed identification when preference is enabled
+      if (state.mode !== "exam" && state.confirmIdentification && !state.awaitingIdConfirmation) {
         state.awaitingIdConfirmation = true;
         confirmText.textContent = `Check "${rawValue}" as your final answer?`;
         confirmBanner.classList.remove("is-hidden");
         confirmYesBtn.focus();
         return;
       }
-      submitGradeRequest({
-        attemptId: state.attemptId,
-        attemptItemId: q.attemptItemId,
-        questionId: q.id,
-        answerText: rawValue
-      });
+      const built = buildAnswerSubmitPayload(q);
+      submitGradeRequest(built);
     }
   });
 
@@ -1401,12 +1792,8 @@ document.addEventListener("DOMContentLoaded", () => {
       identificationInput.focus();
       return;
     }
-    submitGradeRequest({
-      attemptId: state.attemptId,
-      attemptItemId: q.attemptItemId,
-      questionId: q.id,
-      answerText: rawValue
-    });
+    const built = buildAnswerSubmitPayload(q);
+    submitGradeRequest(built);
   });
 
   confirmEditBtn.addEventListener("click", () => {
@@ -1415,44 +1802,163 @@ document.addEventListener("DOMContentLoaded", () => {
     identificationInput.focus();
   });
 
-  async function submitGradeRequest(payload) {
+  retrySaveBtn.addEventListener("click", () => {
+    if (!state.pendingSave || state.isSubmitting) return;
+    // Reuse the EXACT same operationId so a lost-reply commit recovers cleanly without double-writing (T16)
+    submitGradeRequest(state.pendingSave);
+  });
+
+  conflictKeepConfirmedBtn.addEventListener("click", () => {
+    const conflict = state.staleConflict;
+    const q = state.questions[state.currentIndex];
+    if (!conflict || !q || q.attemptItemId !== conflict.attemptItemId) {
+      clearConflictBanner();
+      return;
+    }
+    q.responseVersion = Number(conflict.confirmedVersion || 0);
+    q.isAnswered = q.responseVersion > 0;
+    if (q.type === "mcq") {
+      q.selectedChoiceId = conflict.confirmedResponse?.choiceId || null;
+      q.selectedIndex = (q.choices || []).findIndex((c) => c.id === q.selectedChoiceId);
+      if (q.selectedIndex < 0) q.selectedIndex = null;
+    } else {
+      q.answerText = conflict.confirmedResponse?.answerText || "";
+    }
+    state.pendingSave = null;
+    clearConflictBanner();
+    renderQuestion();
+  });
+
+  conflictOverwriteBtn.addEventListener("click", () => {
+    const conflict = state.staleConflict;
+    const q = state.questions[state.currentIndex];
+    if (!conflict || !q || q.attemptItemId !== conflict.attemptItemId) {
+      clearConflictBanner();
+      return;
+    }
+    q.responseVersion = Number(conflict.confirmedVersion || 0);
+    const retryPayload = Object.assign({}, conflict.payload, {
+      expectedVersion: q.responseVersion,
+      operationId: createOperationId("ovr")
+    });
+    clearConflictBanner();
+    submitGradeRequest({
+      payload: retryPayload,
+      draftLabel: conflict.draftLabel,
+      draftIndex: conflict.draftIndex,
+      draftChoiceId: conflict.draftChoiceId,
+      draftText: conflict.draftText
+    });
+  });
+
+  function handleServerClosedError(runRecord, wasExpired) {
+    stopTimer();
+    resetTimerStyles();
+    finishModal.classList.add("is-hidden");
+    abandonModal.classList.add("is-hidden");
+    clearConflictBanner();
+    state.pendingSave = null;
+    state.attemptId = null;
+    loadPastRuns();
+    renderSummaryResult(runRecord, { autoSubmitted: wasExpired });
+  }
+
+  async function submitGradeRequest(built) {
     const q = state.questions[state.currentIndex];
     if (!q) return;
+
+    const payload = built.payload || built;
+    const isExam = state.mode === "exam";
 
     state.isSubmitting = true;
     state.awaitingIdConfirmation = false;
     confirmBanner.classList.add("is-hidden");
     submitAnswerBtn.disabled = true;
+    setSaveStatus("saving", "Saving...", false);
 
     try {
       const result = await client.gradeAnswer(payload);
+      syncServerClock(result.serverNow);
 
       q.isAnswered = true;
       q.isLocked = Boolean(result.isLocked);
+      q.responseVersion = Number(result.version || (q.responseVersion || 0) + 1);
+      q.savedAt = result.savedAt || null;
+
       if (q.type === "mcq") {
-        q.selectedIndex = state.selectedOptionIndex;
-        q.selectedChoiceId = result.selectedChoiceId || state.selectedChoiceId;
+        q.selectedChoiceId = result.selectedChoiceId || built.draftChoiceId || state.selectedChoiceId;
+        const foundIdx = (q.choices || []).findIndex((c) => c.id === q.selectedChoiceId);
+        q.selectedIndex = foundIdx >= 0 ? foundIdx : built.draftIndex ?? state.selectedOptionIndex;
       } else {
-        q.answerText = result.userAnswer || identificationInput.value.trim();
+        q.answerText = result.userAnswer || built.draftText || identificationInput.value.trim();
       }
 
-      q.feedback = {
-        isCorrect: Boolean(result.isCorrect),
-        userAnswer: result.userAnswer || "",
-        correctAnswer: result.correctAnswer || "",
-        acceptedAliases: Array.isArray(result.acceptedAliases) ? result.acceptedAliases : [],
-        correctChoiceId: result.correctChoiceId || null,
-        rationale: result.rationale || ""
-      };
+      if (!isExam) {
+        q.feedback = {
+          isCorrect: Boolean(result.isCorrect),
+          userAnswer: result.userAnswer || "",
+          correctAnswer: result.correctAnswer || "",
+          acceptedAliases: Array.isArray(result.acceptedAliases) ? result.acceptedAliases : [],
+          correctChoiceId: result.correctChoiceId || null,
+          rationale: result.rationale || ""
+        };
+        state.score = Number(result.score ?? state.score);
+      }
 
-      state.score = Number(result.score ?? state.score);
       state.total = Number(result.total ?? state.total);
       state.answeredCount = Number(result.answeredCount ?? state.answeredCount + 1);
+      state.flaggedCount = Number(result.flaggedCount ?? state.flaggedCount);
+      state.pendingSave = null;
+      clearConflictBanner();
 
       renderQuestion();
-      nextQuestionBtn.focus();
+      if (!isExam) {
+        nextQuestionBtn.focus();
+      }
     } catch (error) {
-      alert(`Grading error: ${error.message}`);
+      if ((error.code === "ATTEMPT_EXPIRED" || error.code === "ATTEMPT_CLOSED") && error.data?.run) {
+        handleServerClosedError(error.data.run, error.code === "ATTEMPT_EXPIRED");
+        return;
+      }
+
+      if (error.code === "STALE_VERSION" && error.data) {
+        showConflictBanner({
+          attemptItemId: q.attemptItemId,
+          confirmedVersion: Number(error.data.confirmedVersion || 0),
+          confirmedResponse: error.data.confirmedResponse || {},
+          payload,
+          draftLabel: built.draftLabel || "(Draft)",
+          draftIndex: built.draftIndex,
+          draftChoiceId: built.draftChoiceId,
+          draftText: built.draftText
+        });
+        setSaveStatus("failed", "Answer not saved — newer confirmed answer found in another tab.", false);
+        submitAnswerBtn.disabled = false;
+        return;
+      }
+
+      if (error.code === "RESPONSE_LOCKED") {
+        q.isLocked = true;
+        renderQuestion();
+        return;
+      }
+
+      // Network / local service failure: keep unsaved input visible & offer Retry Save (B10 / S15 / T15)
+      state.pendingSave = {
+        attemptItemId: q.attemptItemId,
+        payload,
+        draftLabel: built.draftLabel || "",
+        draftIndex: built.draftIndex,
+        draftChoiceId: built.draftChoiceId,
+        draftText: built.draftText,
+        errorMessage: error.message
+      };
+      const prevLabel = getConfirmedLabelForQuestion(q);
+      setSaveStatus(
+        "failed",
+        `Answer not saved (${error.message}). Keep this page open and click Retry Save. Confirmed value remains: ${prevLabel}.`,
+        true
+      );
       submitAnswerBtn.disabled = false;
     } finally {
       state.isSubmitting = false;
@@ -1463,7 +1969,22 @@ document.addEventListener("DOMContentLoaded", () => {
     const total = state.questions.length;
     if (total === 0) return;
 
-    // Look for next unanswered item after current index, wrapping around
+    if (state.mode === "exam") {
+      if (state.currentIndex + 1 < total) {
+        state.currentIndex += 1;
+        renderQuestion();
+        return;
+      }
+      const firstBlank = state.questions.findIndex((q) => !q.isAnswered);
+      if (firstBlank >= 0) {
+        state.currentIndex = firstBlank;
+        renderQuestion();
+        return;
+      }
+      openFinishModal(skipQuestionBtn);
+      return;
+    }
+
     for (let step = 1; step <= total; step += 1) {
       const candidate = (state.currentIndex + step) % total;
       if (!state.questions[candidate].isAnswered) {
@@ -1474,7 +1995,6 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     if (skipMode) {
-      // All items are answered; offer finish dialog
       openFinishModal(skipQuestionBtn);
     } else if (state.currentIndex + 1 < total) {
       state.currentIndex += 1;
@@ -1484,19 +2004,27 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  prevQuestionBtn.addEventListener("click", () => {
+    if (state.currentIndex > 0) {
+      state.currentIndex -= 1;
+      renderQuestion();
+    }
+  });
   nextQuestionBtn.addEventListener("click", () => advanceToNextQuestion(false));
   skipQuestionBtn.addEventListener("click", () => advanceToNextQuestion(true));
 
-  // Finish Confirmation Modal (S12)
+  // Finish Confirmation Modal (S12 / T12)
   function openFinishModal(triggerEl) {
     state.lastFocusedBeforeModal = triggerEl || document.activeElement;
     const total = state.questions.length;
     const answered = state.questions.filter((q) => q.isAnswered).length;
+    const flagged = state.questions.filter((q) => q.isFlagged).length;
     const blanks = Math.max(0, total - answered);
+    const flagNote = state.mode === "exam" && flagged > 0 ? ` (${flagged} flagged for review)` : "";
     finishModalMessage.textContent =
       blanks > 0
-        ? `You have answered ${answered} of ${total} items (${blanks} blank item${blanks === 1 ? "" : "s"} will count as missed). Are you sure you want to finish now?`
-        : `All ${total} items are answered (0 blanks). Ready to finalize and save your result?`;
+        ? `You have answered ${answered} of ${total} items (${blanks} blank item${blanks === 1 ? "" : "s"} will count as missed)${flagNote}. Are you sure you want to finish now?`
+        : `All ${total} items are answered (0 blanks)${flagNote}. Ready to finalize and save your result?`;
     finishModal.classList.remove("is-hidden");
     finishCancelBtn.focus();
   }
@@ -1515,49 +2043,42 @@ document.addEventListener("DOMContentLoaded", () => {
     finalizeSession({ autoSubmitted: false });
   });
 
-  async function finalizeSession(options = {}) {
-    stopTimer();
-    resetTimerStyles();
-
-    const closeReason = options.autoSubmitted ? "expired" : "manual";
-    let runRecord = null;
-
-    try {
-      const response = await client.finishRun({
-        attemptId: state.attemptId,
-        mode: state.mode,
-        topic: state.topic,
-        score: state.score,
-        total: state.total,
-        secondsElapsed: state.secondsElapsed,
-        closeReason
-      });
-      runRecord = response.run || null;
-      if (Array.isArray(response.runs)) {
-        state.pastRuns = response.runs;
-        renderHistoryList(response.runs);
-      }
-    } catch (err) {
-      alert(`Note: could not save run to storage (${err.message}).`);
-    }
-
-    state.attemptId = null;
-
+  function renderSummaryResult(runRecord, opts = {}) {
     const total = runRecord ? Number(runRecord.total || 0) : state.total;
     const correct = runRecord ? Number(runRecord.correctCount ?? runRecord.score ?? 0) : state.score;
     const wrong = runRecord ? Number(runRecord.wrongCount ?? 0) : 0;
-    const blank = runRecord ? Number(runRecord.blankCount ?? Math.max(0, total - correct - wrong)) : Math.max(0, total - correct);
-    const pct = runRecord && typeof runRecord.accuracy === "number"
-      ? runRecord.accuracy
-      : total > 0
-        ? Math.round((correct / total) * 100)
-        : 0;
+    const blank = runRecord
+      ? Number(runRecord.blankCount ?? Math.max(0, total - correct - wrong))
+      : Math.max(0, total - correct);
+    const pct =
+      runRecord && typeof runRecord.accuracy === "number"
+        ? runRecord.accuracy
+        : total > 0
+          ? Math.round((correct / total) * 100)
+          : 0;
+    const elapsed = runRecord && typeof runRecord.secondsElapsed === "number"
+      ? runRecord.secondsElapsed
+      : state.secondsElapsed;
     const missedItems = runRecord && Array.isArray(runRecord.missed) ? runRecord.missed : [];
+    const wasExpired = Boolean(
+      opts.autoSubmitted || opts.autoExpiredOnReopen || (runRecord && runRecord.closeReason === "expired")
+    );
+
+    summaryEyebrow.textContent = wasExpired ? "Exam Time Expired" : "Run Complete";
+    if (wasExpired) {
+      summaryExpiredText.textContent = opts.autoExpiredOnReopen
+        ? "Your previous Exam Simulation reached its deadline while closed. Its single finalized result is shown below."
+        : "Time is up! Your confirmed Exam Simulation answers were automatically finalized and saved.";
+      summaryExpiredBanner.classList.remove("is-hidden");
+    } else {
+      summaryExpiredBanner.classList.add("is-hidden");
+      summaryExpiredText.textContent = "";
+    }
 
     document.getElementById("sum-score").textContent = `${correct} / ${total}`;
     document.getElementById("sum-accuracy").textContent = `${pct}%`;
     document.getElementById("sum-breakdown").textContent = `${correct}C · ${wrong}W · ${blank}B`;
-    document.getElementById("sum-time").textContent = formatTime(state.secondsElapsed);
+    document.getElementById("sum-time").textContent = formatTime(elapsed);
 
     const missedList = document.getElementById("missed-list");
     missedList.replaceChildren();
@@ -1600,10 +2121,42 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     switchView("summary");
+  }
 
-    if (options.autoSubmitted) {
-      alert("Time is up! Your Exam Simulation run was automatically submitted and saved.");
+  async function finalizeSession(options = {}) {
+    if (state.isSubmitting && options.autoSubmitted !== true) return;
+    stopTimer();
+    resetTimerStyles();
+
+    const closeReason = options.autoSubmitted ? "expired" : "manual";
+    const opId = state.finishOperationId || createOperationId("fin");
+    state.finishOperationId = opId;
+
+    let runRecord = null;
+    try {
+      const response = await client.finishRun({
+        attemptId: state.attemptId,
+        mode: state.mode,
+        topic: state.topic,
+        score: state.score,
+        total: state.total,
+        secondsElapsed: state.secondsElapsed,
+        closeReason,
+        operationId: opId
+      });
+      runRecord = response.run || null;
+      if (Array.isArray(response.runs)) {
+        state.pastRuns = response.runs;
+        renderHistoryList(response.runs);
+      }
+    } catch (err) {
+      alert(`Note: could not save run to storage (${err.message}).`);
     }
+
+    state.attemptId = null;
+    state.pendingSave = null;
+    clearConflictBanner();
+    renderSummaryResult(runRecord, { autoSubmitted: Boolean(options.autoSubmitted) });
   }
 
   // ---------------------------------------------------------------------------
@@ -1826,16 +2379,29 @@ document.addEventListener("DOMContentLoaded", () => {
         closeFinishModal();
         return;
       }
+      if (!abandonModal.classList.contains("is-hidden")) {
+        event.preventDefault();
+        closeAbandonModal();
+        return;
+      }
     }
 
     if (isAnyModalOpen() || isTypingElement(document.activeElement)) return;
     if (views.stage.classList.contains("is-hidden")) return;
 
     const q = state.questions[state.currentIndex];
-    if (!q || q.isLocked || state.isSubmitting) return;
+    if (!q || state.isSubmitting) return;
+
+    const key = event.key.toLowerCase();
+    if (key === "f") {
+      event.preventDefault();
+      flagQuestionBtn.click();
+      return;
+    }
+
+    if (q.isLocked) return;
 
     if (q.type === "mcq") {
-      const key = event.key.toLowerCase();
       if (Object.prototype.hasOwnProperty.call(KEY_TO_INDEX, key)) {
         const idx = KEY_TO_INDEX[key];
         const choices = q.choices || [];
@@ -1845,13 +2411,7 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       } else if (event.key === "Enter" && state.selectedOptionIndex !== null) {
         event.preventDefault();
-        submitGradeRequest({
-          attemptId: state.attemptId,
-          attemptItemId: q.attemptItemId,
-          questionId: q.id,
-          choiceId: state.selectedChoiceId,
-          selectedIndex: state.selectedOptionIndex
-        });
+        submitGradeRequest(buildAnswerSubmitPayload(q));
       }
     }
   });
