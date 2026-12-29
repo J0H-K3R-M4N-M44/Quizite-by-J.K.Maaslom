@@ -1,10 +1,8 @@
 document.addEventListener("DOMContentLoaded", () => {
-  const API = {
-    start: "api/start.php",
-    grade: "api/grade.php",
-    preferences: "api/preferences.php",
-    finish: "api/finish.php"
-  };
+  const client = window.QuiziteClient;
+  const runtime = client.getRuntime();
+  const capabilities = runtime.capabilities || {};
+  const storageLabel = capabilities.storageLabel || "server JSON store (with optional MySQL backup)";
 
   const DEFAULT_EXAM_SECONDS_PER_QUESTION = 60;
   const EXAM_WARNING_THRESHOLD_SEC = 15;
@@ -75,11 +73,20 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const historyList = document.getElementById("history-list");
   const historyStatusNote = document.getElementById("history-status-note");
+  const runtimeModeNotice = document.getElementById("runtime-mode-notice");
   const refreshHistoryBtn = document.getElementById("refresh-history-btn");
   const clearHistoryBtn = document.getElementById("clear-history-btn");
   const exportJsonBtn = document.getElementById("export-json-btn");
   const exportCsvBtn = document.getElementById("export-csv-btn");
   const viewHistoryBtn = document.getElementById("view-history-btn");
+
+  if (runtimeModeNotice && capabilities.notice) {
+    runtimeModeNotice.textContent = capabilities.notice;
+    runtimeModeNotice.classList.remove("is-hidden");
+  }
+  if (historyStatusNote) {
+    historyStatusNote.textContent = `Using ${storageLabel}.`;
+  }
 
   function setDrawerOpen(isOpen) {
     appShell.classList.toggle("is-drawer-open", isOpen);
@@ -111,24 +118,6 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  async function postJson(url, payload) {
-    const response = await fetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json"
-      },
-      body: JSON.stringify(payload)
-    });
-
-    const data = await response.json().catch(() => null);
-    if (!response.ok || !data || data.ok === false) {
-      const message = data && data.error ? data.error : `Request failed (${response.status})`;
-      throw new Error(message);
-    }
-    return data;
-  }
-
   function applyPreferencesToUi(prefs) {
     if (!prefs || typeof prefs !== "object") return;
 
@@ -148,12 +137,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
   async function loadPreferences() {
     try {
-      const response = await fetch(API.preferences, {
-        method: "GET",
-        headers: { Accept: "application/json" }
-      });
-      const data = await response.json().catch(() => null);
-      if (response.ok && data && data.ok && data.preferences) {
+      const data = await client.getPreferences();
+      if (data && data.ok && data.preferences) {
         applyPreferencesToUi(data.preferences);
       }
     } catch {
@@ -168,7 +153,7 @@ document.addEventListener("DOMContentLoaded", () => {
     confirmIdToggle.disabled = true;
 
     try {
-      const data = await postJson(API.preferences, {
+      const data = await client.savePreferences({
         confirmIdentification: nextValue
       });
       if (data.preferences) {
@@ -190,7 +175,7 @@ document.addEventListener("DOMContentLoaded", () => {
     examPaceSelect.disabled = true;
 
     try {
-      const data = await postJson(API.preferences, {
+      const data = await client.savePreferences({
         examSecondsPerQuestion: nextValue
       });
       if (data.preferences) {
@@ -306,7 +291,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const selectedTopic = topicSelect.value;
 
     try {
-      const data = await postJson(API.start, {
+      const data = await client.startRun({
         mode,
         topic: selectedTopic
       });
@@ -470,7 +455,7 @@ document.addEventListener("DOMContentLoaded", () => {
     submitAnswerBtn.disabled = true;
 
     try {
-      const result = await postJson(API.grade, payload);
+      const result = await client.gradeAnswer(payload);
 
       state.isAnswered = true;
       state.score = Number(result.score ?? state.score);
@@ -548,14 +533,30 @@ document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("sum-time").textContent = formatTime(state.secondsElapsed);
 
     const missedList = document.getElementById("missed-list");
-    missedList.innerHTML = "";
+    missedList.replaceChildren();
 
     if (state.missed.length === 0) {
-      missedList.innerHTML = "<li>Zero missed items—clean sweep!</li>";
+      const cleanItem = document.createElement("li");
+      cleanItem.textContent = "Zero missed items—clean sweep!";
+      missedList.appendChild(cleanItem);
     } else {
       state.missed.forEach((item) => {
         const li = document.createElement("li");
-        li.innerHTML = `<strong>${item.prompt}</strong><br />Your answer: <em>${item.userAnswer}</em> • Correct: <strong>${item.correctAnswer}</strong>`;
+        const promptStrong = document.createElement("strong");
+        promptStrong.textContent = String(item.prompt ?? "");
+        const userEm = document.createElement("em");
+        userEm.textContent = String(item.userAnswer ?? "");
+        const correctStrong = document.createElement("strong");
+        correctStrong.textContent = String(item.correctAnswer ?? "");
+
+        li.append(
+          promptStrong,
+          document.createElement("br"),
+          document.createTextNode("Your answer: "),
+          userEm,
+          document.createTextNode(" • Correct: "),
+          correctStrong
+        );
         missedList.appendChild(li);
       });
     }
@@ -567,7 +568,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     try {
-      const response = await postJson(API.finish, {
+      const response = await client.finishRun({
         mode: state.mode,
         topic: state.topic,
         score,
@@ -586,10 +587,13 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function renderHistoryList(runs) {
-    historyList.innerHTML = "";
+    historyList.replaceChildren();
 
     if (!Array.isArray(runs) || runs.length === 0) {
-      historyList.innerHTML = '<p class="helper-note">No completed runs saved yet.</p>';
+      const emptyNote = document.createElement("p");
+      emptyNote.className = "helper-note";
+      emptyNote.textContent = "No completed runs saved yet.";
+      historyList.appendChild(emptyNote);
       return;
     }
 
@@ -615,29 +619,50 @@ document.addEventListener("DOMContentLoaded", () => {
       const card = document.createElement("article");
       card.className = "history-item";
 
-      const missedHtml =
-        missedItems.length > 0
-          ? `<details class="history-missed-details">
-               <summary>Missed Items (${missedItems.length})</summary>
-               <ul>
-                 ${missedItems
-                   .map(
-                     (m) =>
-                       `<li><strong>${m.prompt}</strong> — Your answer: <em>${m.userAnswer}</em> | Correct: <strong>${m.correctAnswer}</strong></li>`
-                   )
-                   .join("")}
-               </ul>
-             </details>`
-          : "";
+      const head = document.createElement("div");
+      head.className = "history-item-head";
+      const scoreTitle = document.createElement("strong");
+      scoreTitle.textContent = `${modeLabel} • ${score} / ${total} (${pct}%)`;
+      const topicBadge = document.createElement("span");
+      topicBadge.className = "badge badge-topic";
+      topicBadge.textContent = String(topicLabel);
+      head.append(scoreTitle, topicBadge);
 
-      card.innerHTML = `
-        <div class="history-item-head">
-          <strong>${modeLabel} • ${score} / ${total} (${pct}%)</strong>
-          <span class="badge badge-topic">${topicLabel}</span>
-        </div>
-        <div class="history-meta">Time: ${timeLabel} • ${dateLabel}</div>
-        ${missedHtml}
-      `;
+      const meta = document.createElement("div");
+      meta.className = "history-meta";
+      meta.textContent = `Time: ${timeLabel} • ${dateLabel}`;
+
+      card.append(head, meta);
+
+      if (missedItems.length > 0) {
+        const details = document.createElement("details");
+        details.className = "history-missed-details";
+        const summary = document.createElement("summary");
+        summary.textContent = `Missed Items (${missedItems.length})`;
+        const ul = document.createElement("ul");
+
+        missedItems.forEach((m) => {
+          const li = document.createElement("li");
+          const promptStrong = document.createElement("strong");
+          promptStrong.textContent = String(m.prompt ?? "");
+          const userEm = document.createElement("em");
+          userEm.textContent = String(m.userAnswer ?? "");
+          const correctStrong = document.createElement("strong");
+          correctStrong.textContent = String(m.correctAnswer ?? "");
+
+          li.append(
+            promptStrong,
+            document.createTextNode(" — Your answer: "),
+            userEm,
+            document.createTextNode(" | Correct: "),
+            correctStrong
+          );
+          ul.appendChild(li);
+        });
+
+        details.append(summary, ul);
+        card.appendChild(details);
+      }
 
       historyList.appendChild(card);
     });
@@ -646,18 +671,10 @@ document.addEventListener("DOMContentLoaded", () => {
   async function loadPastRuns() {
     historyStatusNote.textContent = "Loading saved runs...";
     try {
-      const response = await fetch(API.finish, {
-        method: "GET",
-        headers: { Accept: "application/json" }
-      });
-      const data = await response.json().catch(() => null);
-      if (!response.ok || !data || data.ok === false) {
-        throw new Error((data && data.error) || "Could not load past runs.");
-      }
-
+      const data = await client.getPastRuns();
       state.pastRuns = Array.isArray(data.runs) ? data.runs : [];
       renderHistoryList(state.pastRuns);
-      historyStatusNote.textContent = "Showing runs stored in JSON primary store with MySQL backup.";
+      historyStatusNote.textContent = `Showing runs stored in ${storageLabel}.`;
     } catch (error) {
       historyStatusNote.textContent = `Could not load history: ${error.message}`;
     }
@@ -670,7 +687,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     const confirmed = window.confirm(
-      "Clear all saved past runs from both runs.json and MySQL? This cannot be undone."
+      `Clear all saved past runs from ${storageLabel}? This cannot be undone.`
     );
     if (!confirmed) return;
 
@@ -678,7 +695,7 @@ document.addEventListener("DOMContentLoaded", () => {
     historyStatusNote.textContent = "Clearing run history...";
 
     try {
-      const data = await postJson(API.finish, { action: "clear" });
+      const data = await client.clearPastRuns();
       state.pastRuns = Array.isArray(data.runs) ? data.runs : [];
       renderHistoryList(state.pastRuns);
       historyStatusNote.textContent = "Past runs history cleared.";

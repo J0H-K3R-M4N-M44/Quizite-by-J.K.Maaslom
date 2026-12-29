@@ -1,0 +1,2 @@
+# Deny all direct HTTP access to private backend files on Apache 2.4+
+Require all denied

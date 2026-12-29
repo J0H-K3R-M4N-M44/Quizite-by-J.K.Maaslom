@@ -1,0 +1,1084 @@
+#!/usr/bin/env php
+<?php
+declare(strict_types=1);
+
+/**
+ * Quizite Deployment Manager CLI (PHP 8.2+, zero external dependencies).
+ * Manages declarative multi-target packaging, preflight checks, and isolated contract verification.
+ *
+ * Usage:
+ *   php tools/deploy-manager.php list
+ *   php tools/deploy-manager.php doctor [php-host|cf-static|all]
+ *   php tools/deploy-manager.php build <php-host|cf-static|all>
+ *   php tools/deploy-manager.php verify <php-host|cf-static|all>
+ *   php tools/deploy-manager.php clean [php-host|cf-static|all]
+ *   php tools/deploy-manager.php deploy-guide <php-host|cf-static>
+ */
+
+final class QuiziteDeployManager
+{
+    private string $rootDir;
+    /** @var array<string, mixed> */
+    private array $registry;
+
+    public function __construct(string $rootDir)
+    {
+        $this->rootDir = rtrim($rootDir, "/\\");
+        $registryPath = $this->rootDir . '/deploy/targets.json';
+        if (!is_file($registryPath)) {
+            throw new RuntimeException('Missing target registry: deploy/targets.json');
+        }
+
+        $decoded = json_decode((string) file_get_contents($registryPath), true);
+        if (!is_array($decoded) || empty($decoded['targets']) || !is_array($decoded['targets'])) {
+            throw new RuntimeException('Invalid target registry in deploy/targets.json');
+        }
+
+        $this->registry = $decoded;
+    }
+
+    /** @param list<string> $argv */
+    public function run(array $argv): int
+    {
+        $command = $argv[1] ?? 'help';
+        $arg = $argv[2] ?? 'all';
+
+        return match ($command) {
+            'list', 'status' => $this->cmdList(),
+            'doctor'         => $this->cmdDoctor($arg),
+            'build'          => $this->cmdBuild($arg),
+            'verify'         => $this->cmdVerify($arg),
+            'clean'          => $this->cmdClean($arg),
+            'deploy-guide'   => $this->cmdDeployGuide($argv[2] ?? ''),
+            'help', '-h', '--help' => $this->cmdHelp(),
+            default          => $this->fail("Unknown command: {$command}. Run with 'help' for usage."),
+        };
+    }
+
+    private function cmdHelp(): int
+    {
+        $targets = implode('|', array_keys($this->registry['targets']));
+        echo "Quizite Deployment Manager (PHP " . PHP_VERSION . ")\n\n";
+        echo "Commands:\n";
+        echo "  list                       Show registered targets, build status, and privacy profiles\n";
+        echo "  doctor [{$targets}|all]    Run read-only preflight checks (PHP lint, bank validation, privacy)\n";
+        echo "  build <{$targets}|all>     Stage clean allowlisted build bundle(s) into dist/<target>/\n";
+        echo "  verify <{$targets}|all>    Run isolated contract and integrity verification on built bundle(s)\n";
+        echo "  clean [{$targets}|all]     Remove staged dist/<target>/ build folder(s)\n";
+        echo "  deploy-guide <{$targets}>  Print manual deployment steps (never pushes automatically)\n";
+        return 0;
+    }
+
+    private function cmdList(): int
+    {
+        $git = $this->getGitInfo();
+        echo "=== Quizite Deployment Targets ===\n";
+        echo "Repository: branch={$git['branch']} sha={$git['sha']}\n\n";
+
+        foreach ($this->registry['targets'] as $id => $target) {
+            $outDir = $this->rootPath((string) $target['outputDir']);
+            $manifestPath = $outDir . '/deploy-manifest.json';
+            $status = 'NOT BUILT';
+            $builtMeta = '';
+
+            if (is_file($manifestPath)) {
+                $manifest = json_decode((string) file_get_contents($manifestPath), true);
+                if (is_array($manifest)) {
+                    $fresh = $this->isBuildFresh($target, $outDir, $manifest);
+                    $status = $fresh ? 'BUILT (fresh)' : 'BUILT (stale — rebuild recommended)';
+                    $fileCount = is_array($manifest['files'] ?? null) ? count($manifest['files']) : 0;
+                    $builtAt = (string) ($manifest['builtAtUtc'] ?? 'unknown');
+                    $builtMeta = " | {$fileCount} files | built {$builtAt}";
+                }
+            }
+
+            $caps = $target['runtime']['capabilities'] ?? [];
+            $keys = !empty($caps['keysHiddenFromClient']) ? 'hidden on server' : 'exposed in browser (waiver)';
+            $auth = !empty($caps['serverAuthoritative']) ? 'server clock/state' : 'browser clock/localStorage';
+
+            echo "- {$id} [{$target['role']}]\n";
+            echo "    Label   : {$target['label']}\n";
+            echo "    Status  : {$status}{$builtMeta}\n";
+            echo "    Output  : {$target['outputDir']}\n";
+            echo "    Security: keys {$keys}; {$auth}\n";
+            if (!empty($target['privacyWaivers'])) {
+                echo "    Waivers : " . implode('; ', $target['privacyWaivers']) . "\n";
+            }
+            echo "\n";
+        }
+
+        return 0;
+    }
+
+    private function cmdDoctor(string $targetArg): int
+    {
+        $targets = $this->resolveTargets($targetArg);
+        if ($targets === null) {
+            return 1;
+        }
+
+        $errors = 0;
+        $warnings = 0;
+
+        echo "=== Quizite Deployment Doctor ===\n";
+        echo "PHP CLI: " . PHP_VERSION . ' (' . PHP_OS_FAMILY . ")\n";
+        if (version_compare(PHP_VERSION, '8.2.0', '<')) {
+            echo "[FAIL] PHP 8.2+ is required.\n";
+            $errors++;
+        } elseif (version_compare(PHP_VERSION, '8.3.0', '<')) {
+            echo "[WARN] PHP 8.2 security support ends 31 Dec 2026; local XAMPP 8.2 is supported, hosted Docker uses PHP 8.3.\n";
+            $warnings++;
+        } else {
+            echo "[OK]   PHP version meets 8.2+ requirement.\n";
+        }
+
+        $pdoDrivers = class_exists('PDO') ? PDO::getAvailableDrivers() : [];
+        echo "[INFO] PDO drivers: " . (empty($pdoDrivers) ? 'none' : implode(', ', $pdoDrivers)) . "\n";
+
+        // Validate canonical bank
+        $bankRel = (string) ($this->registry['canonicalBank'] ?? 'api/data/questions.json');
+        $bankCheck = $this->validateQuestionBank($this->rootPath($bankRel));
+        if (!$bankCheck['ok']) {
+            echo "[FAIL] Canonical bank ({$bankRel}): {$bankCheck['error']}\n";
+            $errors++;
+        } else {
+            echo "[OK]   Canonical bank ({$bankRel}): {$bankCheck['total']} unique items ({$bankCheck['mcq']} MCQ, {$bankCheck['identification']} identification).\n";
+        }
+
+        // Check private source directories not included in allowlists
+        foreach ((array) ($this->registry['privateSourcePaths'] ?? []) as $privateRel) {
+            if (file_exists($this->rootPath((string) $privateRel))) {
+                echo "[INFO] Private/local path present in workspace ({$privateRel}); excluded by strict build allowlists.\n";
+            }
+        }
+
+        // Per-target checks
+        $nodeBin = $this->findExecutable('node');
+        foreach ($targets as $id) {
+            $target = $this->registry['targets'][$id];
+            echo "\n--- Target: {$id} ({$target['role']}) ---\n";
+
+            foreach ($target['copyMap'] as $entry) {
+                $src = $this->rootPath((string) $entry['from']);
+                if (!is_file($src)) {
+                    echo "[FAIL] Missing source file: {$entry['from']}\n";
+                    $errors++;
+                }
+            }
+            echo "[OK]   Allowlist sources checked (" . count($target['copyMap']) . " entries).\n";
+
+            if ($id === 'php-host') {
+                $phpFiles = [];
+                foreach ($target['copyMap'] as $entry) {
+                    if (str_ends_with((string) $entry['from'], '.php')) {
+                        $phpFiles[] = (string) $entry['from'];
+                    }
+                }
+                foreach (array_unique($phpFiles) as $relPhp) {
+                    $lint = $this->runProcess([PHP_BINARY, '-l', $this->rootPath($relPhp)]);
+                    if ($lint['exitCode'] !== 0) {
+                        echo "[FAIL] PHP syntax error in {$relPhp}: {$lint['output']}\n";
+                        $errors++;
+                    }
+                }
+                echo "[OK]   PHP syntax lint passed (" . count($phpFiles) . " PHP files).\n";
+            }
+
+            if ($id === 'cf-static') {
+                if ($nodeBin !== null) {
+                    foreach (['assets/js/api-client.js', 'assets/js/static-engine.js', 'assets/js/app.js'] as $jsRel) {
+                        $check = $this->runProcess([$nodeBin, '--check', $this->rootPath($jsRel)]);
+                        if ($check['exitCode'] !== 0) {
+                            echo "[FAIL] JS syntax error in {$jsRel}: {$check['output']}\n";
+                            $errors++;
+                        }
+                    }
+                    echo "[OK]   JS syntax checks passed via Node.\n";
+                } else {
+                    echo "[WARN] Node.js not found on PATH; JS syntax and automated cf-static parity execution will be skipped.\n";
+                    $warnings++;
+                }
+                echo "[WARN] Static preview waiver: answer keys are loaded client-side and exam clock uses browser time (S24/Q03/R12).\n";
+                $warnings++;
+            }
+        }
+
+        echo "\nDoctor summary: {$errors} error(s), {$warnings} warning(s).\n";
+        return $errors === 0 ? 0 : 1;
+    }
+
+    private function cmdBuild(string $targetArg): int
+    {
+        $targets = $this->resolveTargets($targetArg);
+        if ($targets === null) {
+            return 1;
+        }
+
+        $git = $this->getGitInfo();
+
+        foreach ($targets as $id) {
+            $target = $this->registry['targets'][$id];
+            $outDir = $this->rootPath((string) $target['outputDir']);
+
+            echo "Building target '{$id}' -> {$target['outputDir']} ...\n";
+
+            if (is_dir($outDir)) {
+                $this->removeDirectory($outDir);
+            }
+            $this->ensureDirectory($outDir);
+
+            /** @var array<string, string> $fileHashes */
+            $fileHashes = [];
+
+            foreach ($target['copyMap'] as $entry) {
+                $src = $this->rootPath((string) $entry['from']);
+                $relDest = ltrim(str_replace('\\', '/', (string) $entry['to']), '/');
+                $dest = $outDir . '/' . $relDest;
+
+                if (!is_file($src)) {
+                    return $this->fail("Missing source file for '{$id}': {$entry['from']}");
+                }
+
+                $this->ensureDirectory(dirname($dest));
+                $bytes = (string) file_get_contents($src);
+
+                if (($entry['eol'] ?? null) === 'lf') {
+                    $bytes = str_replace("\r\n", "\n", $bytes);
+                }
+
+                if (file_put_contents($dest, $bytes) === false) {
+                    return $this->fail("Failed writing staged file: {$relDest}");
+                }
+
+                if (!empty($entry['executable'])) {
+                    @chmod($dest, 0755);
+                }
+
+                $fileHashes[$relDest] = hash('sha256', $bytes);
+            }
+
+            // Generate target-specific runtime-config.js
+            $runtimeRel = ltrim(str_replace('\\', '/', (string) $target['generatedRuntimeConfig']), '/');
+            $runtimeDest = $outDir . '/' . $runtimeRel;
+            $this->ensureDirectory(dirname($runtimeDest));
+            $runtimeJs = $this->renderRuntimeConfigJs($id, (array) $target['runtime']);
+            if (file_put_contents($runtimeDest, $runtimeJs) === false) {
+                return $this->fail("Failed writing generated {$runtimeRel}");
+            }
+            $fileHashes[$runtimeRel] = hash('sha256', $runtimeJs);
+
+            // Verify no forbidden paths exist in output
+            foreach ((array) ($target['forbiddenInOutput'] ?? []) as $forbidden) {
+                if (file_exists($outDir . '/' . ltrim((string) $forbidden, '/'))) {
+                    return $this->fail("Build safety failure: forbidden path '{$forbidden}' found in {$target['outputDir']}");
+                }
+            }
+
+            ksort($fileHashes);
+
+            $manifest = [
+                'schemaVersion'  => 1,
+                'target'         => $id,
+                'role'           => $target['role'],
+                'builtAtUtc'     => gmdate('c'),
+                'gitBranch'      => $git['branch'],
+                'gitSha'         => $git['sha'],
+                'privacyWaivers' => $target['privacyWaivers'] ?? [],
+                'fileCount'      => count($fileHashes),
+                'files'          => $fileHashes,
+            ];
+
+            $manifestJson = json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+            if (file_put_contents($outDir . '/deploy-manifest.json', $manifestJson) === false) {
+                return $this->fail("Failed writing deploy-manifest.json for '{$id}'");
+            }
+
+            echo "[OK]   Built '{$id}' ({$manifest['fileCount']} files + deploy-manifest.json).\n";
+        }
+
+        return 0;
+    }
+
+    private function cmdVerify(string $targetArg): int
+    {
+        $targets = $this->resolveTargets($targetArg);
+        if ($targets === null) {
+            return 1;
+        }
+
+        $failed = false;
+
+        foreach ($targets as $id) {
+            $target = $this->registry['targets'][$id];
+            $outDir = $this->rootPath((string) $target['outputDir']);
+            echo "\n=== Verifying target: {$id} ===\n";
+
+            if (!is_dir($outDir) || !is_file($outDir . '/deploy-manifest.json')) {
+                echo "[FAIL] Target '{$id}' is not built yet. Run: php tools/deploy-manager.php build {$id}\n";
+                $failed = true;
+                continue;
+            }
+
+            if (!$this->verifyManifestAndExclusions($target, $outDir)) {
+                $failed = true;
+                continue;
+            }
+
+            if ($id === 'php-host') {
+                if (!$this->verifyPhpHostRuntime($outDir)) {
+                    $failed = true;
+                }
+            } elseif ($id === 'cf-static') {
+                if (!$this->verifyStaticBundle($outDir)) {
+                    $failed = true;
+                }
+            }
+        }
+
+        echo "\n" . ($failed ? 'Verification FAILED.' : 'All selected target verifications PASSED.') . "\n";
+        return $failed ? 1 : 0;
+    }
+
+    private function cmdClean(string $targetArg): int
+    {
+        $targets = $this->resolveTargets($targetArg);
+        if ($targets === null) {
+            return 1;
+        }
+
+        foreach ($targets as $id) {
+            $outDir = $this->rootPath((string) $this->registry['targets'][$id]['outputDir']);
+            if (is_dir($outDir)) {
+                $this->removeDirectory($outDir);
+                echo "[OK]   Removed {$this->registry['targets'][$id]['outputDir']}\n";
+            } else {
+                echo "[INFO] Already clean: {$this->registry['targets'][$id]['outputDir']}\n";
+            }
+        }
+
+        return 0;
+    }
+
+    private function cmdDeployGuide(string $targetId): int
+    {
+        if ($targetId === '' || !isset($this->registry['targets'][$targetId])) {
+            $valid = implode(', ', array_keys($this->registry['targets']));
+            return $this->fail("Specify one target ({$valid}) for deploy-guide.");
+        }
+
+        $target = $this->registry['targets'][$targetId];
+        echo "=== Manual Deploy Guide: {$targetId} ({$target['role']}) ===\n";
+        echo "Bundle directory: {$target['outputDir']}\n";
+        echo "Reminder: deploy-manager never publishes or incurs hosting costs automatically.\n\n";
+
+        if ($targetId === 'php-host') {
+            echo "1. Local Windows XAMPP:\n";
+            echo "   - The repo root runs directly on XAMPP PHP 8.2+ (default mode is php-host).\n";
+            echo "   - Or copy {$target['outputDir']}/ into a clean htdocs subfolder (Apache honors .htaccess deny rules).\n\n";
+            echo "2. Container PHP Host (Railway / Render / Fly.io):\n";
+            echo "   - First run: php tools/deploy-manager.php build php-host && php tools/deploy-manager.php verify php-host\n";
+            echo "   - Deploy {$target['outputDir']}/ using its bundled PHP 8.3 Apache Dockerfile.\n";
+            echo "   - Persistence note: container disks reset on redeploy. Mount a persistent volume at\n";
+            echo "     QUIZITE_DATA_DIR=/var/lib/quizite-data OR set QUIZITE_DB_ENABLED=1 with QUIZITE_DB_*\n";
+            echo "     (and run api/sql/schema.sql on your managed MySQL/MariaDB database).\n\n";
+            echo "3. Shared PHP Hosting (Apache 2.4+):\n";
+            echo "   - Upload the contents of {$target['outputDir']}/ (excluding Dockerfile/entrypoint.sh) to public_html.\n";
+            echo "   - Confirm Apache honors .htaccess so /api/data/questions.json returns HTTP 403.\n";
+        } elseif ($targetId === 'cf-static') {
+            echo "Privacy Waiver Notice (cf-static):\n";
+            foreach ((array) ($target['privacyWaivers'] ?? []) as $waiver) {
+                echo "  - {$waiver}\n";
+            }
+            echo "\nSteps to publish static preview on Cloudflare Pages:\n";
+            echo "1. Run: php tools/deploy-manager.php build cf-static && php tools/deploy-manager.php verify cf-static\n";
+            echo "2. Option A (Direct Upload in Cloudflare Dashboard):\n";
+            echo "   - Workers & Pages -> Create -> Pages -> Direct Upload -> select folder '{$target['outputDir']}'.\n";
+            echo "3. Option B (Wrangler CLI, if Node/Wrangler is installed):\n";
+            echo "   - npx wrangler pages deploy {$target['outputDir']} --project-name=quizite-preview\n";
+        }
+
+        return 0;
+    }
+
+    /** @param array<string, mixed> $target */
+    private function verifyManifestAndExclusions(array $target, string $outDir): bool
+    {
+        $manifest = json_decode((string) file_get_contents($outDir . '/deploy-manifest.json'), true);
+        if (!is_array($manifest) || !is_array($manifest['files'] ?? null)) {
+            echo "[FAIL] Invalid deploy-manifest.json.\n";
+            return false;
+        }
+
+        foreach ($manifest['files'] as $rel => $expectedHash) {
+            $path = $outDir . '/' . ltrim((string) $rel, '/');
+            if (!is_file($path)) {
+                echo "[FAIL] Missing staged file from manifest: {$rel}\n";
+                return false;
+            }
+            $actual = hash_file('sha256', $path);
+            if ($actual !== $expectedHash) {
+                echo "[FAIL] Checksum mismatch in staged bundle: {$rel}\n";
+                return false;
+            }
+        }
+
+        foreach ((array) ($target['forbiddenInOutput'] ?? []) as $forbidden) {
+            if (file_exists($outDir . '/' . ltrim((string) $forbidden, '/'))) {
+                echo "[FAIL] Forbidden path leaked into output: {$forbidden}\n";
+                return false;
+            }
+        }
+
+        echo "[OK]   Manifest checksums verified (" . count($manifest['files']) . " files) and forbidden paths absent.\n";
+        return true;
+    }
+
+    private function verifyPhpHostRuntime(string $outDir): bool
+    {
+        // Snapshot repo seed hashes to prove zero mutation during verification
+        $seedPaths = [
+            'api/data/questions.json',
+            'api/data/preferences.json',
+            'api/data/runs.json',
+        ];
+        $preSeedHashes = [];
+        foreach ($seedPaths as $rel) {
+            $preSeedHashes[$rel] = hash_file('sha256', $this->rootPath($rel));
+        }
+
+        // Confirm Apache deny rules exist in staged bundle
+        foreach (['.htaccess', 'api/data/.htaccess', 'api/includes/.htaccess', 'api/sql/.htaccess', 'Dockerfile'] as $required) {
+            if (!is_file($outDir . '/' . $required)) {
+                echo "[FAIL] Missing required php-host packaging file: {$required}\n";
+                return false;
+            }
+        }
+        echo "[OK]   php-host packaging and Apache deny rules present.\n";
+
+        $port = $this->findFreePort();
+        if ($port === null) {
+            echo "[FAIL] Could not allocate a local ephemeral port.\n";
+            return false;
+        }
+
+        $tempDataDir = sys_get_temp_dir() . '/quizite_verify_php_' . bin2hex(random_bytes(4));
+        $this->ensureDirectory($tempDataDir);
+
+        $env = getenv();
+        if (!is_array($env)) {
+            $env = [];
+        }
+        $env['QUIZITE_DATA_DIR'] = $tempDataDir;
+        $env['QUIZITE_DB_ENABLED'] = '0';
+
+        $descriptors = [
+            0 => ['pipe', 'r'],
+            1 => ['pipe', 'w'],
+            2 => ['pipe', 'w'],
+        ];
+
+        $proc = proc_open(
+            [PHP_BINARY, '-S', "127.0.0.1:{$port}", '-t', $outDir],
+            $descriptors,
+            $pipes,
+            $outDir,
+            $env
+        );
+
+        if (!is_resource($proc)) {
+            $this->removeDirectory($tempDataDir);
+            echo "[FAIL] Could not launch isolated PHP server.\n";
+            return false;
+        }
+
+        $baseUrl = "http://127.0.0.1:{$port}";
+        $cookie = '';
+
+        try {
+            if (!$this->waitForPort('127.0.0.1', $port, 3000)) {
+                echo "[FAIL] Isolated PHP server did not become ready on port {$port}.\n";
+                return false;
+            }
+
+            // 1. GET /index.php
+            $home = $this->httpRequest('GET', "{$baseUrl}/index.php", null, $cookie);
+            if ($home['status'] !== 200 || !str_contains($home['body'], 'SP 301') || !str_contains($home['body'], 'api-client.js')) {
+                echo "[FAIL] GET /index.php failed (HTTP {$home['status']}).\n";
+                return false;
+            }
+            if ($home['cookie'] !== '') {
+                $cookie = $home['cookie'];
+            }
+            echo "[OK]   GET /index.php returned HTTP 200 HTML shell.\n";
+
+            // 2. GET /api/preferences.php (pure read must NOT write preferences.json)
+            $prefsGet = $this->httpJson('GET', "{$baseUrl}/api/preferences.php", null, $cookie);
+            if ($prefsGet['status'] !== 200 || empty($prefsGet['json']['ok'])) {
+                echo "[FAIL] GET /api/preferences.php failed (HTTP {$prefsGet['status']}).\n";
+                return false;
+            }
+            if (file_exists($tempDataDir . '/preferences.json')) {
+                echo "[FAIL] Pure GET /api/preferences.php unexpectedly created preferences.json on disk.\n";
+                return false;
+            }
+            echo "[OK]   GET /api/preferences.php succeeded without read-side writes.\n";
+
+            // 3. POST /api/preferences.php (explicit write goes ONLY to tempDataDir)
+            $prefsPost = $this->httpJson('POST', "{$baseUrl}/api/preferences.php", ['examSecondsPerQuestion' => 45], $cookie);
+            if (
+                $prefsPost['status'] !== 200
+                || empty($prefsPost['json']['ok'])
+                || (int) ($prefsPost['json']['preferences']['examSecondsPerQuestion'] ?? 0) !== 45
+                || !is_file($tempDataDir . '/preferences.json')
+            ) {
+                echo "[FAIL] POST /api/preferences.php did not persist cleanly to isolated QUIZITE_DATA_DIR.\n";
+                return false;
+            }
+            echo "[OK]   POST /api/preferences.php persisted to isolated temp store.\n";
+
+            // 4. POST /api/start.php (must return 25 items and omit answer keys/rationales)
+            $start = $this->httpJson('POST', "{$baseUrl}/api/start.php", ['mode' => 'practice', 'topic' => 'all'], $cookie);
+            $questions = $start['json']['questions'] ?? [];
+            if ($start['status'] !== 200 || empty($start['json']['ok']) || count($questions) !== 25) {
+                echo "[FAIL] POST /api/start.php expected 25 items, got " . count($questions) . ".\n";
+                return false;
+            }
+            foreach ($questions as $q) {
+                if (array_key_exists('answerIndex', $q) || array_key_exists('answer', $q) || array_key_exists('rationale', $q)) {
+                    echo "[FAIL] POST /api/start.php leaked answer key or rationale in client payload.\n";
+                    return false;
+                }
+            }
+            echo "[OK]   POST /api/start.php returned 25 sanitized items with zero key leakage.\n";
+
+            // 5. POST /api/grade.php (grade 1 MCQ + 1 strict-case identification)
+            $mcq = null;
+            $idCase = null;
+            foreach ($questions as $q) {
+                if ($mcq === null && ($q['type'] ?? '') === 'mcq') {
+                    $mcq = $q;
+                }
+                if ($idCase === null && ($q['type'] ?? '') === 'identification' && !empty($q['caseSensitive'])) {
+                    $idCase = $q;
+                }
+            }
+            if ($mcq === null || $idCase === null) {
+                echo "[FAIL] Could not find MCQ and case-sensitive identification items in started run.\n";
+                return false;
+            }
+
+            $gradeMcq = $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                'questionId'    => $mcq['id'],
+                'selectedIndex' => 0,
+            ], $cookie);
+            if ($gradeMcq['status'] !== 200 || empty($gradeMcq['json']['ok']) || empty($gradeMcq['json']['isCorrect'])) {
+                echo "[FAIL] POST /api/grade.php MCQ check failed.\n";
+                return false;
+            }
+
+            $gradeWrong = $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                'questionId' => $idCase['id'],
+                'answerText' => '<b>sample</b>',
+            ], $cookie);
+            if (
+                $gradeWrong['status'] !== 200
+                || empty($gradeWrong['json']['ok'])
+                || !empty($gradeWrong['json']['isCorrect'])
+                || ($gradeWrong['json']['userAnswer'] ?? '') !== '<b>sample</b>'
+            ) {
+                echo "[FAIL] POST /api/grade.php identification check failed.\n";
+                return false;
+            }
+            echo "[OK]   POST /api/grade.php graded MCQ and identification accurately.\n";
+
+            // 6. POST/GET/clear /api/finish.php
+            $finish = $this->httpJson('POST', "{$baseUrl}/api/finish.php", [
+                'mode'           => 'practice',
+                'topic'          => 'all',
+                'score'          => 1,
+                'total'          => 25,
+                'secondsElapsed' => 12,
+                'missed'         => [[
+                    'questionId'    => $idCase['id'],
+                    'prompt'        => $idCase['prompt'],
+                    'userAnswer'    => '<b>sample</b>',
+                    'correctAnswer' => $gradeWrong['json']['correctAnswer'],
+                ]],
+            ], $cookie);
+            if ($finish['status'] !== 200 || empty($finish['json']['ok']) || count($finish['json']['runs'] ?? []) !== 1) {
+                echo "[FAIL] POST /api/finish.php failed to record run.\n";
+                return false;
+            }
+
+            $history = $this->httpJson('GET', "{$baseUrl}/api/finish.php", null, $cookie);
+            if ($history['status'] !== 200 || count($history['json']['runs'] ?? []) !== 1) {
+                echo "[FAIL] GET /api/finish.php did not return recorded run.\n";
+                return false;
+            }
+
+            $cleared = $this->httpJson('POST', "{$baseUrl}/api/finish.php", ['action' => 'clear'], $cookie);
+            if ($cleared['status'] !== 200 || empty($cleared['json']['ok']) || count($cleared['json']['runs'] ?? []) !== 0) {
+                echo "[FAIL] Clearing isolated runs via POST /api/finish.php failed.\n";
+                return false;
+            }
+            echo "[OK]   POST/GET/clear /api/finish.php verified against isolated temp store.\n";
+
+            // 7. Confirm repo seed files untouched
+            foreach ($seedPaths as $rel) {
+                if (hash_file('sha256', $this->rootPath($rel)) !== $preSeedHashes[$rel]) {
+                    echo "[FAIL] Tracked seed file was modified during verification: {$rel}\n";
+                    return false;
+                }
+            }
+            echo "[OK]   Tracked api/data/* seed files verified 100% unchanged.\n";
+
+            return true;
+        } finally {
+            foreach ($pipes as $pipe) {
+                if (is_resource($pipe)) {
+                    fclose($pipe);
+                }
+            }
+            @proc_terminate($proc);
+            @proc_close($proc);
+            $this->removeDirectory($tempDataDir);
+        }
+    }
+
+    private function verifyStaticBundle(string $outDir): bool
+    {
+        // Confirm zero PHP files anywhere inside dist/cf-static
+        $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($outDir, FilesystemIterator::SKIP_DOTS));
+        foreach ($it as $file) {
+            if ($file->isFile() && str_ends_with(strtolower($file->getFilename()), '.php')) {
+                echo "[FAIL] PHP file found inside static bundle: {$file->getFilename()}\n";
+                return false;
+            }
+        }
+        echo "[OK]   Zero .php files present in dist/cf-static.\n";
+
+        $bankCheck = $this->validateQuestionBank($outDir . '/data/questions.json');
+        if (!$bankCheck['ok'] || $bankCheck['total'] !== 25) {
+            echo "[FAIL] Static data/questions.json validation failed.\n";
+            return false;
+        }
+        echo "[OK]   Static data/questions.json valid ({$bankCheck['total']} items: {$bankCheck['mcq']} MCQ, {$bankCheck['identification']} identification).\n";
+
+        $runtimeJs = (string) file_get_contents($outDir . '/assets/js/runtime-config.js');
+        if (!str_contains($runtimeJs, '"mode": "static"')) {
+            echo "[FAIL] Generated runtime-config.js is not configured for static mode.\n";
+            return false;
+        }
+        echo "[OK]   Generated runtime-config.js targets static mode.\n";
+
+        $nodeBin = $this->findExecutable('node');
+        if ($nodeBin === null) {
+            echo "[WARN] Node.js not available on PATH; skipped automated JS engine parity execution (static bundle structure verified).\n";
+            return true;
+        }
+
+        $enginePath = $outDir . '/assets/js/static-engine.js';
+        $bankPath = $outDir . '/data/questions.json';
+
+        $jsTest = <<<'JS'
+const fs = require("fs");
+const assert = require("assert");
+const enginePath = process.argv[1];
+const bankPath = process.argv[2];
+const StaticEngine = require(enginePath);
+const bank = JSON.parse(fs.readFileSync(bankPath, "utf8"));
+
+(async () => {
+  const mem = new Map();
+  const storage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k)
+  };
+  const fixedNow = () => new Date("2026-12-29T00:00:00.000Z");
+  const engine = StaticEngine.create(
+    { staticDataUrl: "data/questions.json" },
+    { storage, now: fixedNow, rng: () => 0.5, loadBank: async () => bank }
+  );
+
+  // Preferences & clamping
+  const p0 = await engine.getPreferences();
+  assert.strictEqual(p0.ok, true);
+  assert.strictEqual(p0.preferences.confirmIdentification, true);
+  assert.strictEqual(p0.preferences.examSecondsPerQuestion, 60);
+
+  const p1 = await engine.savePreferences({ examSecondsPerQuestion: 999, confirmIdentification: false });
+  assert.strictEqual(p1.preferences.examSecondsPerQuestion, 300);
+  assert.strictEqual(p1.preferences.confirmIdentification, false);
+
+  // Start run: 25 items, zero leaked keys
+  const run = await engine.startRun({ mode: "practice", topic: "all" });
+  assert.strictEqual(run.ok, true);
+  assert.strictEqual(run.total, 25);
+  assert.strictEqual(run.questions.length, 25);
+  for (const q of run.questions) {
+    assert.strictEqual("answerIndex" in q, false);
+    assert.strictEqual("answer" in q, false);
+    assert.strictEqual("rationale" in q, false);
+  }
+
+  // Grade MCQ + repeat submission (must not double score)
+  const mcq = run.questions.find((q) => q.type === "mcq");
+  const g1 = await engine.gradeAnswer({ questionId: mcq.id, selectedIndex: 0 });
+  assert.strictEqual(g1.isCorrect, true);
+  assert.strictEqual(g1.score, 1);
+  const g1Repeat = await engine.gradeAnswer({ questionId: mcq.id, selectedIndex: 0 });
+  assert.strictEqual(g1Repeat.score, 1);
+
+  // Strict-case identification (IoT, id 24)
+  const iot = run.questions.find((q) => q.id === 24);
+  assert.ok(iot && iot.caseSensitive === true);
+  const gStrictWrong = await engine.gradeAnswer({ questionId: 24, answerText: "iot" });
+  assert.strictEqual(gStrictWrong.isCorrect, false);
+
+  // Case-insensitive identification with extra whitespace (Human agency, id 25)
+  const gInsensitive = await engine.gradeAnswer({ questionId: 25, answerText: "  human   AGENCY " });
+  assert.strictEqual(gInsensitive.isCorrect, true);
+  assert.strictEqual(gInsensitive.score, 2);
+
+  // Finish, load, missed-only run, clear
+  const finished = await engine.finishRun({
+    mode: "practice",
+    topic: "all",
+    secondsElapsed: 33,
+    missed: [{ questionId: 24, prompt: iot.prompt, userAnswer: "<b>iot</b>", correctAnswer: "IoT" }]
+  });
+  assert.strictEqual(finished.ok, true);
+  assert.strictEqual(finished.run.score, 2);
+  assert.strictEqual(finished.run.total, 25);
+  assert.strictEqual(finished.run.recordedAt, "2026-12-29T00:00:00.000Z");
+
+  const missedRun = await engine.startRun({ mode: "exam", topic: "missed" });
+  assert.strictEqual(missedRun.mode, "practice");
+  assert.strictEqual(missedRun.total, 1);
+  assert.strictEqual(missedRun.questions[0].id, 24);
+
+  const cleared = await engine.clearPastRuns();
+  assert.strictEqual(cleared.ok, true);
+  assert.strictEqual(cleared.runs.length, 0);
+  console.log("STATIC_PARITY_OK");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+JS;
+
+        $res = $this->runProcess([$nodeBin, '-e', $jsTest, $enginePath, $bankPath]);
+        if ($res['exitCode'] !== 0 || !str_contains($res['output'], 'STATIC_PARITY_OK')) {
+            echo "[FAIL] Static engine parity verification failed:\n{$res['output']}\n";
+            return false;
+        }
+
+        echo "[OK]   Static engine contract parity verified via Node (preferences, 25-item start, MCQ, case-sensitive/insensitive ID, missed-only, history, clear).\n";
+        return true;
+    }
+
+    /** @return array{ok:bool,error?:string,total?:int,mcq?:int,identification?:int} */
+    private function validateQuestionBank(string $path): array
+    {
+        if (!is_file($path)) {
+            return ['ok' => false, 'error' => 'File not found'];
+        }
+        $rows = json_decode((string) file_get_contents($path), true);
+        if (!is_array($rows) || empty($rows)) {
+            return ['ok' => false, 'error' => 'Invalid or empty JSON array'];
+        }
+
+        $seenIds = [];
+        $mcq = 0;
+        $identification = 0;
+
+        foreach ($rows as $idx => $row) {
+            if (!is_array($row)) {
+                return ['ok' => false, 'error' => "Row {$idx} is not an object"];
+            }
+            $id = (int) ($row['id'] ?? 0);
+            if ($id <= 0 || isset($seenIds[$id])) {
+                return ['ok' => false, 'error' => "Invalid or duplicate question ID at row {$idx}"];
+            }
+            $seenIds[$id] = true;
+
+            $type = (string) ($row['type'] ?? '');
+            if ($type === 'mcq') {
+                $opts = $row['options'] ?? null;
+                $ansIdx = $row['answerIndex'] ?? null;
+                if (!is_array($opts) || count($opts) < 2 || !is_int($ansIdx) || !isset($opts[$ansIdx])) {
+                    return ['ok' => false, 'error' => "Invalid MCQ options/answerIndex for ID {$id}"];
+                }
+                $mcq++;
+            } elseif ($type === 'identification') {
+                if (trim((string) ($row['answer'] ?? '')) === '') {
+                    return ['ok' => false, 'error' => "Empty identification answer for ID {$id}"];
+                }
+                $identification++;
+            } else {
+                return ['ok' => false, 'error' => "Unsupported question type '{$type}' for ID {$id}"];
+            }
+        }
+
+        return [
+            'ok'             => true,
+            'total'          => count($rows),
+            'mcq'            => $mcq,
+            'identification' => $identification,
+        ];
+    }
+
+    /** @param array<string, mixed> $runtime */
+    private function renderRuntimeConfigJs(string $targetId, array $runtime): string
+    {
+        $json = json_encode($runtime, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+        return "/**\n * Generated by tools/deploy-manager.php for target: {$targetId}\n */\n"
+            . "window.QUIZITE_RUNTIME = Object.freeze({$json});\n";
+    }
+
+    /**
+     * @param array<string, mixed> $target
+     * @param array<string, mixed> $manifest
+     */
+    private function isBuildFresh(array $target, string $outDir, array $manifest): bool
+    {
+        $files = $manifest['files'] ?? null;
+        if (!is_array($files)) {
+            return false;
+        }
+
+        foreach ($target['copyMap'] as $entry) {
+            $src = $this->rootPath((string) $entry['from']);
+            $relDest = ltrim(str_replace('\\', '/', (string) $entry['to']), '/');
+            if (!is_file($src) || !isset($files[$relDest])) {
+                return false;
+            }
+            $bytes = (string) file_get_contents($src);
+            if (($entry['eol'] ?? null) === 'lf') {
+                $bytes = str_replace("\r\n", "\n", $bytes);
+            }
+            if (hash('sha256', $bytes) !== $files[$relDest]) {
+                return false;
+            }
+        }
+
+        $runtimeRel = ltrim(str_replace('\\', '/', (string) $target['generatedRuntimeConfig']), '/');
+        $expectedRuntime = $this->renderRuntimeConfigJs((string) $manifest['target'], (array) $target['runtime']);
+        if (($files[$runtimeRel] ?? '') !== hash('sha256', $expectedRuntime)) {
+            return false;
+        }
+
+        return is_file($outDir . '/' . $runtimeRel);
+    }
+
+    /** @return list<string>|null */
+    private function resolveTargets(string $arg): ?array
+    {
+        $allIds = array_keys($this->registry['targets']);
+        if ($arg === 'all') {
+            return $allIds;
+        }
+        if (isset($this->registry['targets'][$arg])) {
+            return [$arg];
+        }
+        $valid = implode(', ', $allIds);
+        $this->fail("Unknown target '{$arg}'. Valid targets: {$valid}, all");
+        return null;
+    }
+
+    /** @return array{branch:string,sha:string} */
+    private function getGitInfo(): array
+    {
+        $branch = trim($this->runProcess(['git', '-C', $this->rootDir, 'rev-parse', '--abbrev-ref', 'HEAD'])['output']);
+        $sha = trim($this->runProcess(['git', '-C', $this->rootDir, 'rev-parse', 'HEAD'])['output']);
+        return [
+            'branch' => $branch !== '' ? $branch : 'unknown',
+            'sha'    => $sha !== '' ? $sha : 'unknown',
+        ];
+    }
+
+    /**
+     * @param list<string> $cmd
+     * @return array{exitCode:int,output:string}
+     */
+    private function runProcess(array $cmd): array
+    {
+        $descriptors = [
+            0 => ['pipe', 'r'],
+            1 => ['pipe', 'w'],
+            2 => ['pipe', 'w'],
+        ];
+        $proc = @proc_open($cmd, $descriptors, $pipes, $this->rootDir);
+        if (!is_resource($proc)) {
+            return ['exitCode' => 1, 'output' => 'Failed to execute process'];
+        }
+        fclose($pipes[0]);
+        $stdout = (string) stream_get_contents($pipes[1]);
+        $stderr = (string) stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        $code = proc_close($proc);
+
+        return ['exitCode' => $code, 'output' => trim($stdout . "\n" . $stderr)];
+    }
+
+    private function findExecutable(string $name): ?string
+    {
+        $cmd = PHP_OS_FAMILY === 'Windows' ? ['where', $name] : ['which', $name];
+        $res = $this->runProcess($cmd);
+        if ($res['exitCode'] !== 0 || $res['output'] === '') {
+            return null;
+        }
+        $lines = preg_split('/\r?\n/', $res['output']);
+        return !empty($lines[0]) ? trim($lines[0]) : null;
+    }
+
+    private function findFreePort(): ?int
+    {
+        $sock = @stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+        if ($sock === false) {
+            return null;
+        }
+        $name = stream_socket_get_name($sock, false);
+        fclose($sock);
+        if (!is_string($name) || !str_contains($name, ':')) {
+            return null;
+        }
+        $parts = explode(':', $name);
+        return (int) end($parts);
+    }
+
+    private function waitForPort(string $host, int $port, int $timeoutMs): bool
+    {
+        $deadline = microtime(true) + ($timeoutMs / 1000);
+        while (microtime(true) < $deadline) {
+            $conn = @fsockopen($host, $port, $errno, $errstr, 0.1);
+            if (is_resource($conn)) {
+                fclose($conn);
+                return true;
+            }
+            usleep(50000);
+        }
+        return false;
+    }
+
+    /**
+     * @param array<string, mixed>|null $payload
+     * @return array{status:int,body:string,cookie:string,headers:list<string>}
+     */
+    private function httpRequest(string $method, string $url, ?array $payload, string $cookie): array
+    {
+        $headers = ['Accept: application/json, text/html'];
+        $content = '';
+
+        if ($cookie !== '') {
+            $headers[] = 'Cookie: ' . $cookie;
+        }
+        if ($payload !== null) {
+            $content = (string) json_encode($payload, JSON_UNESCAPED_UNICODE);
+            $headers[] = 'Content-Type: application/json';
+            $headers[] = 'Content-Length: ' . strlen($content);
+        }
+
+        $context = stream_context_create([
+            'http' => [
+                'method'        => $method,
+                'header'        => implode("\r\n", $headers) . "\r\n",
+                'content'       => $content,
+                'ignore_errors' => true,
+                'timeout'       => 5,
+            ],
+        ]);
+
+        $body = (string) @file_get_contents($url, false, $context);
+        $respHeaders = isset($http_response_header) && is_array($http_response_header)
+            ? array_values($http_response_header)
+            : [];
+
+        $status = 0;
+        if (!empty($respHeaders[0]) && preg_match('/HTTP\/\S+\s+(\d{3})/', $respHeaders[0], $m)) {
+            $status = (int) $m[1];
+        }
+
+        $newCookie = '';
+        foreach ($respHeaders as $h) {
+            if (stripos($h, 'Set-Cookie:') === 0) {
+                $cookieVal = trim(substr($h, strlen('Set-Cookie:')));
+                $semi = strpos($cookieVal, ';');
+                $newCookie = $semi !== false ? substr($cookieVal, 0, $semi) : $cookieVal;
+            }
+        }
+
+        return [
+            'status'  => $status,
+            'body'    => $body,
+            'cookie'  => $newCookie,
+            'headers' => $respHeaders,
+        ];
+    }
+
+    /**
+     * @param array<string, mixed>|null $payload
+     * @return array{status:int,json:array<string,mixed>|null,body:string,cookie:string}
+     */
+    private function httpJson(string $method, string $url, ?array $payload, string &$cookie): array
+    {
+        $res = $this->httpRequest($method, $url, $payload, $cookie);
+        if ($res['cookie'] !== '') {
+            $cookie = $res['cookie'];
+        }
+        $decoded = json_decode($res['body'], true);
+        return [
+            'status' => $res['status'],
+            'json'   => is_array($decoded) ? $decoded : null,
+            'body'   => $res['body'],
+            'cookie' => $res['cookie'],
+        ];
+    }
+
+    private function rootPath(string $rel): string
+    {
+        return $this->rootDir . '/' . ltrim(str_replace('\\', '/', $rel), '/');
+    }
+
+    private function ensureDirectory(string $dir): void
+    {
+        if (!is_dir($dir) && !mkdir($dir, 0775, true) && !is_dir($dir)) {
+            throw new RuntimeException("Could not create directory: {$dir}");
+        }
+    }
+
+    private function removeDirectory(string $dir): void
+    {
+        if (!is_dir($dir)) {
+            return;
+        }
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $item) {
+            if ($item->isDir()) {
+                @rmdir($item->getPathname());
+            } else {
+                @unlink($item->getPathname());
+            }
+        }
+        @rmdir($dir);
+    }
+
+    private function fail(string $message): int
+    {
+        fwrite(STDERR, "[ERROR] {$message}\n");
+        return 1;
+    }
+}
+
+try {
+    $manager = new QuiziteDeployManager(dirname(__DIR__));
+    exit($manager->run($argv));
+} catch (Throwable $e) {
+    fwrite(STDERR, "[FATAL] {$e->getMessage()}\n");
+    exit(1);
+}

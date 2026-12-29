@@ -1,0 +1,7 @@
+.git
+docs
+dist
+tools
+deploy
+*.bak
+*.tmp

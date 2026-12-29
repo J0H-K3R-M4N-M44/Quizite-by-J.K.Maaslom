@@ -1,0 +1,125 @@
+{
+  "schemaVersion": 1,
+  "defaultTarget": "php-host",
+  "canonicalBank": "api/data/questions.json",
+  "privateSourcePaths": [
+    "docs",
+    ".git",
+    ".env",
+    "dist",
+    "data"
+  ],
+  "targets": {
+    "php-host": {
+      "label": "PHP Host (XAMPP / Railway / Render / Fly.io / Shared PHP)",
+      "role": "authoritative",
+      "description": "Single authoritative PHP backend with server-side grading, hidden exam keys, and external private writable data storage.",
+      "outputDir": "dist/php-host",
+      "generatedRuntimeConfig": "assets/js/runtime-config.js",
+      "privacyWaivers": [],
+      "runtime": {
+        "target": "php-host",
+        "mode": "php",
+        "endpoints": {
+          "start": "api/start.php",
+          "grade": "api/grade.php",
+          "preferences": "api/preferences.php",
+          "finish": "api/finish.php"
+        },
+        "staticDataUrl": "data/questions.json",
+        "staticEngineScript": "assets/js/static-engine.js",
+        "capabilities": {
+          "serverAuthoritative": true,
+          "keysHiddenFromClient": true,
+          "storageLabel": "server JSON store (with optional MySQL backup)",
+          "notice": ""
+        }
+      },
+      "copyMap": [
+        { "from": "index.html", "to": "index.html" },
+        { "from": "index.php", "to": "index.php" },
+        { "from": "LICENSE", "to": "LICENSE" },
+        { "from": "README.md", "to": "README.md" },
+        { "from": "assets/css/styles.css", "to": "assets/css/styles.css" },
+        { "from": "assets/js/api-client.js", "to": "assets/js/api-client.js" },
+        { "from": "assets/js/app.js", "to": "assets/js/app.js" },
+        { "from": "api/start.php", "to": "api/start.php" },
+        { "from": "api/grade.php", "to": "api/grade.php" },
+        { "from": "api/preferences.php", "to": "api/preferences.php" },
+        { "from": "api/finish.php", "to": "api/finish.php" },
+        { "from": "api/includes/bootstrap.php", "to": "api/includes/bootstrap.php" },
+        { "from": "api/includes/helper.php", "to": "api/includes/helper.php" },
+        { "from": "api/includes/storage.php", "to": "api/includes/storage.php" },
+        { "from": "api/data/questions.json", "to": "api/data/questions.json" },
+        { "from": "api/data/preferences.json", "to": "api/data/preferences.json" },
+        { "from": "api/data/runs.json", "to": "api/data/runs.json" },
+        { "from": "api/sql/schema.sql", "to": "api/sql/schema.sql" },
+        { "from": "deploy/php/.htaccess", "to": ".htaccess" },
+        { "from": "deploy/php/deny.htaccess", "to": "api/data/.htaccess" },
+        { "from": "deploy/php/deny.htaccess", "to": "api/includes/.htaccess" },
+        { "from": "deploy/php/deny.htaccess", "to": "api/sql/.htaccess" },
+        { "from": "deploy/php/Dockerfile", "to": "Dockerfile", "eol": "lf" },
+        { "from": "deploy/php/entrypoint.sh", "to": "entrypoint.sh", "eol": "lf", "executable": true },
+        { "from": "deploy/php/.dockerignore", "to": ".dockerignore" }
+      ],
+      "forbiddenInOutput": [
+        "assets/js/static-engine.js",
+        "docs",
+        ".git",
+        "tools",
+        "deploy",
+        ".env"
+      ]
+    },
+    "cf-static": {
+      "label": "Cloudflare Pages Static Preview (HTML/JS only, no server)",
+      "role": "preview",
+      "description": "Zero-backend static bundle for Cloudflare Pages. Runs fully in the browser with localStorage persistence.",
+      "outputDir": "dist/cf-static",
+      "generatedRuntimeConfig": "assets/js/runtime-config.js",
+      "privacyWaivers": [
+        "S24/Q03: question bank and answer keys are loaded in the browser",
+        "R12: exam timer uses the browser clock rather than a server clock",
+        "Persistence: preferences and run history are stored only in browser localStorage"
+      ],
+      "runtime": {
+        "target": "cf-static",
+        "mode": "static",
+        "endpoints": {
+          "start": "",
+          "grade": "",
+          "preferences": "",
+          "finish": ""
+        },
+        "staticDataUrl": "data/questions.json",
+        "staticEngineScript": "assets/js/static-engine.js",
+        "capabilities": {
+          "serverAuthoritative": false,
+          "keysHiddenFromClient": false,
+          "storageLabel": "browser localStorage (this device only)",
+          "notice": "Static Preview Mode: Runs entirely in your browser and stores history in localStorage. Answer keys are loaded client-side; use PHP Host for server-side grading and hidden exam keys."
+        }
+      },
+      "copyMap": [
+        { "from": "index.html", "to": "index.html" },
+        { "from": "LICENSE", "to": "LICENSE" },
+        { "from": "assets/css/styles.css", "to": "assets/css/styles.css" },
+        { "from": "assets/js/api-client.js", "to": "assets/js/api-client.js" },
+        { "from": "assets/js/static-engine.js", "to": "assets/js/static-engine.js" },
+        { "from": "assets/js/app.js", "to": "assets/js/app.js" },
+        { "from": "api/data/questions.json", "to": "data/questions.json" },
+        { "from": "deploy/cloudflare/_headers", "to": "_headers" }
+      ],
+      "forbiddenInOutput": [
+        "index.php",
+        "api",
+        "docs",
+        ".git",
+        "tools",
+        "deploy",
+        "Dockerfile",
+        ".env"
+      ]
+    }
+  }
+}

@@ -1,0 +1,18 @@
+DirectoryIndex index.php index.html
+Options -Indexes
+
+# Block direct HTTP access to private backend internals, seed data, SQL, and hidden files (S24)
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteRule ^(?:\.|api/(?:data|includes|sql)(?:/|$)|data(?:/|$)|deploy(?:/|$)|docs(?:/|$)|tools(?:/|$)) - [F,L,NC]
+</IfModule>
+
+<FilesMatch "(^\.|^deploy-manifest\.json$|\.sql$)">
+  Require all denied
+</FilesMatch>
+
+<IfModule mod_headers.c>
+  Header always set X-Content-Type-Options "nosniff"
+  Header always set X-Frame-Options "SAMEORIGIN"
+  Header always set Referrer-Policy "same-origin"
+</IfModule>

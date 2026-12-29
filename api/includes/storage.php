@@ -1,22 +1,51 @@
 <?php
+declare(strict_types=1);
+
 /**
- * Return a PDO connection to XAMPP MySQL, or null if MySQL is unavailable.
+ * Check whether MySQL/MariaDB backup persistence is enabled via environment configuration.
+ * Set QUIZITE_DB_ENABLED=0 (or false) for isolated test runs or file-only hosts.
+ */
+function is_mysql_storage_enabled(): bool
+{
+    $flag = getenv('QUIZITE_DB_ENABLED');
+    if ($flag === false || trim((string) $flag) === '') {
+        return true;
+    }
+
+    $normalized = strtolower(trim((string) $flag));
+    return !in_array($normalized, ['0', 'false', 'off', 'no'], true);
+}
+
+/**
+ * Return a PDO connection to MySQL/MariaDB, or null if disabled or unavailable.
  */
 function get_pdo_connection(): ?PDO
 {
     static $pdo = null;
     static $attempted = false;
 
+    if (!is_mysql_storage_enabled()) {
+        return null;
+    }
+
     if ($attempted) {
         return $pdo;
     }
     $attempted = true;
 
-    $host = getenv('SP301_DB_HOST') ?: '127.0.0.1';
-    $port = getenv('SP301_DB_PORT') ?: '3306';
-    $db   = getenv('SP301_DB_NAME') ?: 'sp301_game';
-    $user = getenv('SP301_DB_USER') ?: 'root';
-    $pass = getenv('SP301_DB_PASS') ?: '';
+    if (!class_exists('PDO')) {
+        return null;
+    }
+
+    $host = getenv('QUIZITE_DB_HOST') ?: getenv('SP301_DB_HOST') ?: '127.0.0.1';
+    $port = getenv('QUIZITE_DB_PORT') ?: getenv('SP301_DB_PORT') ?: '3306';
+    $db   = getenv('QUIZITE_DB_NAME') ?: getenv('SP301_DB_NAME') ?: 'sp301_game';
+    $user = getenv('QUIZITE_DB_USER') ?: getenv('SP301_DB_USER') ?: 'root';
+    $pass = getenv('QUIZITE_DB_PASS');
+    if ($pass === false) {
+        $pass = getenv('SP301_DB_PASS');
+    }
+    $pass = $pass === false ? '' : (string) $pass;
 
     $dsn = "mysql:host={$host};port={$port};dbname={$db};charset=utf8mb4";
 
@@ -25,6 +54,7 @@ function get_pdo_connection(): ?PDO
             PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
             PDO::ATTR_EMULATE_PREPARES   => false,
+            PDO::ATTR_TIMEOUT            => 2,
         ]);
     } catch (PDOException $e) {
         $pdo = null;
@@ -33,8 +63,29 @@ function get_pdo_connection(): ?PDO
     return $pdo;
 }
 
+/**
+ * Bundled read-only seed directory containing tracked starter JSON files (api/data).
+ */
+function get_seed_data_dir(): string
+{
+    return dirname(__DIR__) . '/data';
+}
+
+/**
+ * Private writable runtime data directory.
+ * Prefer QUIZITE_DATA_DIR (or SP301_DATA_DIR) outside the public web root on hosted setups.
+ */
 function get_data_dir(): string
 {
+    $configured = getenv('QUIZITE_DATA_DIR');
+    if ($configured === false || trim((string) $configured) === '') {
+        $configured = getenv('SP301_DATA_DIR');
+    }
+
+    if (is_string($configured) && trim($configured) !== '') {
+        return rtrim(trim($configured), "/\\");
+    }
+
     return dirname(__DIR__, 2) . '/data';
 }
 
@@ -43,12 +94,16 @@ function get_json_path(string $filename): string
     return get_data_dir() . '/' . ltrim($filename, '/');
 }
 
-/**
- * Read a JSON file safely. Returns null if missing, unreadable, or invalid JSON.
- */
-function read_json_store(string $filename): ?array
+function get_seed_json_path(string $filename): string
 {
-    $path = get_json_path($filename);
+    return get_seed_data_dir() . '/' . ltrim($filename, '/');
+}
+
+/**
+ * Read a JSON file from an explicit path safely. Returns null if missing, unreadable, or invalid JSON.
+ */
+function read_json_file_at(string $path): ?array
+{
     if (!is_file($path) || !is_readable($path)) {
         return null;
     }
@@ -67,7 +122,23 @@ function read_json_store(string $filename): ?array
 }
 
 /**
- * Write data to a JSON file using an exclusive file lock.
+ * Read a JSON file from the writable runtime store.
+ */
+function read_json_store(string $filename): ?array
+{
+    return read_json_file_at(get_json_path($filename));
+}
+
+/**
+ * Read a read-only bundled seed JSON file from api/data without modifying it.
+ */
+function read_seed_json_store(string $filename): ?array
+{
+    return read_json_file_at(get_seed_json_path($filename));
+}
+
+/**
+ * Write data to a JSON file in the writable runtime store using an exclusive file lock.
  */
 function write_json_store(string $filename, array $data): bool
 {
@@ -94,7 +165,8 @@ function normalize_question_record(array $row): array
         ? 'identification'
         : 'mcq';
 
-    $options = $row['options'] ?? null;
+    // Support both JSON ("options") and SQL schema ("options_json") column names.
+    $options = $row['options'] ?? $row['options_json'] ?? null;
     if (is_string($options) && $options !== '') {
         $decodedOptions = json_decode($options, true);
         $options = is_array($decodedOptions) ? $decodedOptions : [];
@@ -187,43 +259,42 @@ function backup_questions_to_mysql(array $questions): bool
 }
 
 /**
- * Load questions: JSON primary -> MySQL fallback -> starter seed fallback.
+ * Load questions read-only without silently mutating runtime files or MySQL during reads:
+ * runtime JSON -> MySQL backup -> bundled api/data/questions.json seed -> in-memory starter seed.
  */
 function load_questions_with_fallback(array $seedQuestions): array
 {
     $jsonRows = read_json_store('questions.json');
     if (is_array($jsonRows) && !empty($jsonRows)) {
-        $normalized = array_map('normalize_question_record', $jsonRows);
-        backup_questions_to_mysql($normalized);
-        return $normalized;
+        return array_map('normalize_question_record', $jsonRows);
     }
 
-    // JSON missing or malformed: try MySQL backup
+    // Runtime JSON absent or invalid: check MySQL backup if enabled and reachable.
     $pdo = get_pdo_connection();
     if ($pdo) {
         try {
             $stmt = $pdo->query('SELECT id, topic, q_type, prompt, options_json, correct_answer, case_sensitive, rationale FROM questions ORDER BY id ASC');
             $dbRows = $stmt ? $stmt->fetchAll() : [];
             if (!empty($dbRows)) {
-                $normalized = array_map('normalize_question_record', $dbRows);
-                write_json_store('questions.json', $normalized);
-                return $normalized;
+                return array_map('normalize_question_record', $dbRows);
             }
         } catch (PDOException $e) {
-            // Fall through to starter seed
+            // Fall through to bundled canonical seed
         }
     }
 
-    // Last resort: use built-in starter questions and heal JSON + MySQL
-    $normalizedSeed = array_map('normalize_question_record', $seedQuestions);
-    write_json_store('questions.json', $normalizedSeed);
-    backup_questions_to_mysql($normalizedSeed);
+    // Read-only canonical bundled bank (api/data/questions.json, 25 SP 301 items).
+    $bundledRows = read_seed_json_store('questions.json');
+    if (is_array($bundledRows) && !empty($bundledRows)) {
+        return array_map('normalize_question_record', $bundledRows);
+    }
 
-    return $normalizedSeed;
+    // Last resort: in-memory starter questions (no disk/DB side effects on read).
+    return array_map('normalize_question_record', $seedQuestions);
 }
 
 /**
- * Record a completed run to runs.json first, then mirror to MySQL quiz_runs.
+ * Record a completed run to runs.json first, then mirror to MySQL quiz_runs if available.
  */
 function record_run_with_fallback(array $runRecord): bool
 {
@@ -234,7 +305,7 @@ function record_run_with_fallback(array $runRecord): bool
 
     $recordWithTime = $runRecord;
     if (empty($recordWithTime['recordedAt'])) {
-        $recordWithTime['recordedAt'] = date('c');
+        $recordWithTime['recordedAt'] = gmdate('c');
     }
 
     $runs[] = $recordWithTime;
@@ -266,7 +337,7 @@ function record_run_with_fallback(array $runRecord): bool
 }
 
 /**
- * Read saved past runs from runs.json first, falling back to MySQL quiz_runs.
+ * Read saved past runs from runtime runs.json first, falling back to MySQL quiz_runs.
  */
 function load_past_runs_records(): array
 {
@@ -331,7 +402,8 @@ function normalize_exam_seconds_per_question($value): int
 }
 
 /**
- * Load user preferences: JSON primary -> MySQL fallback -> default.
+ * Load user preferences read-only without hidden writes on read:
+ * runtime JSON -> MySQL backup -> bundled api/data/preferences.json -> defaults.
  */
 function load_preferences_with_fallback(array $defaults): array
 {
@@ -340,25 +412,27 @@ function load_preferences_with_fallback(array $defaults): array
         'examSecondsPerQuestion' => normalize_exam_seconds_per_question($defaults['examSecondsPerQuestion'] ?? 60),
     ];
 
-    $jsonPrefs = read_json_store('preferences.json');
-    if (is_array($jsonPrefs)) {
-        if (array_key_exists('confirmIdentification', $jsonPrefs)) {
-            $merged['confirmIdentification'] = filter_var(
-                $jsonPrefs['confirmIdentification'],
+    $applyJsonPrefs = static function (array $source, array $base): array {
+        if (array_key_exists('confirmIdentification', $source)) {
+            $base['confirmIdentification'] = filter_var(
+                $source['confirmIdentification'],
                 FILTER_VALIDATE_BOOLEAN
             );
         }
-        if (array_key_exists('examSecondsPerQuestion', $jsonPrefs)) {
-            $merged['examSecondsPerQuestion'] = normalize_exam_seconds_per_question(
-                $jsonPrefs['examSecondsPerQuestion']
+        if (array_key_exists('examSecondsPerQuestion', $source)) {
+            $base['examSecondsPerQuestion'] = normalize_exam_seconds_per_question(
+                $source['examSecondsPerQuestion']
             );
         }
+        return $base;
+    };
 
-        save_preferences_to_mysql($merged);
-        return $merged;
+    $jsonPrefs = read_json_store('preferences.json');
+    if (is_array($jsonPrefs)) {
+        return $applyJsonPrefs($jsonPrefs, $merged);
     }
 
-    // JSON missing or corrupted: check MySQL backup
+    // Runtime JSON absent or corrupted: check MySQL backup if available.
     $pdo = get_pdo_connection();
     if ($pdo) {
         try {
@@ -375,16 +449,17 @@ function load_preferences_with_fallback(array $defaults): array
                 $merged['examSecondsPerQuestion'] = normalize_exam_seconds_per_question(
                     $row['exam_seconds_per_question'] ?? 60
                 );
-                write_json_store('preferences.json', $merged);
                 return $merged;
             }
         } catch (PDOException $e) {
-            // Fall through to defaults
+            // Fall through to bundled defaults
         }
     }
 
-    write_json_store('preferences.json', $merged);
-    save_preferences_to_mysql($merged);
+    $bundledPrefs = read_seed_json_store('preferences.json');
+    if (is_array($bundledPrefs)) {
+        return $applyJsonPrefs($bundledPrefs, $merged);
+    }
 
     return $merged;
 }
@@ -417,7 +492,7 @@ function save_preferences_to_mysql(array $preferences): bool
 }
 
 /**
- * Save preferences to JSON first, then mirror to PDO MySQL.
+ * Save preferences to runtime JSON first, then mirror to PDO MySQL if available.
  */
 function save_preferences_with_fallback(array $preferences): array
 {
@@ -437,7 +512,7 @@ function save_preferences_with_fallback(array $preferences): array
 }
 
 /**
- * Clear saved runs from both runs.json and MySQL quiz_runs.
+ * Clear saved runs from runtime runs.json and MySQL quiz_runs if available.
  */
 function clear_past_runs_with_fallback(): bool
 {

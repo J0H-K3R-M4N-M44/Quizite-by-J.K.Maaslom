@@ -73,7 +73,7 @@ $record = [
     'accuracy'       => $accuracy,
     'secondsElapsed' => $secondsElapsed,
     'missed'         => $missed,
-    'recordedAt'     => date('c'),
+    'recordedAt'     => gmdate('c'),
 ];
 
 $saved = record_run_with_fallback($record);

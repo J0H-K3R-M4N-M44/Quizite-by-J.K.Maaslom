@@ -1,0 +1,10 @@
+/*
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: SAMEORIGIN
+  Referrer-Policy: same-origin
+
+/assets/js/runtime-config.js
+  Cache-Control: no-store
+
+/data/questions.json
+  Cache-Control: no-store

@@ -1,0 +1,15 @@
+# Generated deployment bundles (built by tools/deploy-manager.php)
+/dist/
+
+# Local runtime writable JSON store (kept separate from tracked api/data seed)
+/data/
+
+# Local secrets and environment overrides
+.env
+.env.*
+
+# Editor and OS noise
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak
