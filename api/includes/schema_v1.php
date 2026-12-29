@@ -128,6 +128,16 @@ function quizite_schema_v1_statements(string $driver): array
             FOREIGN KEY (revision_id) REFERENCES question_revisions(id)
         ){$engine}",
 
+        "CREATE TABLE IF NOT EXISTS attempt_item_choices (
+            attempt_item_id VARCHAR(80) NOT NULL,
+            display_ordinal INT NOT NULL,
+            choice_id VARCHAR(96) NOT NULL,
+            PRIMARY KEY (attempt_item_id, display_ordinal),
+            UNIQUE (attempt_item_id, choice_id),
+            FOREIGN KEY (attempt_item_id) REFERENCES attempt_items(id) ON DELETE CASCADE,
+            FOREIGN KEY (choice_id) REFERENCES question_choices(id)
+        ){$engine}",
+
         "CREATE TABLE IF NOT EXISTS attempt_responses (
             attempt_item_id VARCHAR(80) NOT NULL PRIMARY KEY,
             choice_id VARCHAR(96) NULL,

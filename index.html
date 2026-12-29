@@ -3,7 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SP 301: Social &amp; Professional Issues — Final Review</title>
+  <title>Quizite — SP 301 &amp; Personal Study Reviewer</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-size='18' font-weight='700' fill='%23ffffff'%3EQ%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="assets/css/styles.css" />
 </head>
 <body>
@@ -11,22 +12,23 @@
     <!-- Push Sidebar Drawer -->
     <aside class="sidebar-drawer" id="sidebar-drawer" aria-label="Navigation and Preferences">
       <div class="sidebar-header">
-        <span class="sidebar-brand">SP 301 Control</span>
+        <span class="sidebar-brand">Quizite Control</span>
         <button type="button" class="icon-btn" id="drawer-close-btn" aria-label="Close sidebar">✕</button>
       </div>
 
       <nav class="sidebar-section" aria-label="Primary Views">
         <p class="sidebar-label">Views</p>
-        <button type="button" class="nav-item is-active" data-nav="hero">🏠 Setup &amp; Hero</button>
+        <button type="button" class="nav-item is-active" data-nav="hero">🏠 Setup &amp; Study</button>
+        <button type="button" class="nav-item" data-nav="library">📚 Library &amp; Editor</button>
         <button type="button" class="nav-item" data-nav="stage">🎯 Active Stage</button>
         <button type="button" class="nav-item" data-nav="summary">📊 Summary</button>
         <button type="button" class="nav-item" data-nav="history">📜 Past Runs</button>
       </nav>
 
       <div class="sidebar-section">
-        <p class="sidebar-label">Topic Filter</p>
-        <label class="field-group">
-          <span>Module Scope</span>
+        <p class="sidebar-label">Quick Topic Scope</p>
+        <label class="field-group" for="topic-select">
+          <span>Topic Filter</span>
           <select id="topic-select">
             <option value="all">All Topics (Mixed)</option>
             <option value="Professional Ethics">Module 3: Professional Ethics</option>
@@ -43,7 +45,7 @@
           <input type="checkbox" id="confirm-id-toggle" checked />
         </label>
         <p class="helper-note">
-          Prompts "Are you sure?" before grading typed identification answers (helpful for case-sensitive acronyms like <code>RA 10173</code>).
+          Prompts "Are you sure?" before grading typed identification answers (helpful for strict-case acronyms like <code>RA 10173</code> or <code>IoT</code>).
         </p>
 
         <label class="field-group pref-field" for="exam-pace-select">
@@ -59,24 +61,24 @@
 
       <div class="sidebar-footer">
         <p class="shortcut-hint">
-          <strong>Shortcuts:</strong><br />
+          <strong>Shortcuts (Stage):</strong><br />
           <code>1–4</code> or <code>Q W E R</code> → Select A–D<br />
-          <code>Enter</code> → Submit / Next
+          <code>Enter</code> → Check / Next<br />
+          <em>Disabled while typing in fields.</em>
         </p>
       </div>
     </aside>
 
-    <!-- Main Workspace (Pushes right when drawer opens) -->
+    <!-- Main Workspace -->
     <div class="main-wrapper">
-      <!-- Top Status Bar -->
       <header class="top-bar">
         <div class="top-bar-left">
           <button type="button" class="icon-btn" id="drawer-toggle-btn" aria-expanded="false" aria-controls="sidebar-drawer" aria-label="Toggle menu">
             ☰
           </button>
           <div class="brand-group">
-            <span class="brand-badge">SP 301</span>
-            <h1 class="brand-title">Final Exam Review</h1>
+            <span class="brand-badge">Quizite</span>
+            <h1 class="brand-title">SP 301 &amp; Personal Study</h1>
           </div>
         </div>
 
@@ -88,71 +90,287 @@
         </div>
       </header>
 
-      <!-- Main Fluid Container -->
       <main class="container">
-        <!-- VIEW 1: HERO / SETUP SCREEN -->
-        <section class="view-panel" id="hero-view">
+        <!-- VIEW 1: SETUP & STUDY -->
+        <section class="view-panel" id="hero-view" aria-labelledby="hero-heading">
           <div class="hero-card">
-            <span class="eyebrow">Social and Professional Issues • Final Term Prep</span>
-            <h2>Master Professional Ethics &amp; The Future of Globalization</h2>
+            <span class="eyebrow">Offline-First Personal Reviewer</span>
+            <h2 id="hero-heading" tabindex="-1">Study SP 301 or Your Own Question Banks</h2>
             <p class="hero-lead">
-              Built around the SP 301 review blueprint with multiple-choice and identification items, instant rationale feedback, ergonomic keyboard controls, and automatic run logging.
+              Practice with immediate rationales, simulate timed exams, organize custom mixed banks, and preserve revision history across attempts.
             </p>
             <p class="helper-note is-hidden" id="runtime-mode-notice" role="note"></p>
 
+            <!-- Active Session Resume Banner -->
+            <div class="inline-alert is-hidden" id="resume-active-banner" role="region" aria-label="Active session">
+              <div>
+                <strong>Active session in progress</strong>
+                <p class="helper-note" id="resume-active-details"></p>
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" id="resume-active-btn">Resume Session</button>
+            </div>
+
+            <!-- Study Setup Filters (B08 / S07) -->
+            <div class="setup-panel" aria-label="Study session filters">
+              <div class="setup-grid">
+                <label class="field-group" for="setup-bank-select">
+                  <span>Question Bank</span>
+                  <select id="setup-bank-select">
+                    <option value="sp301">SP 301: Social &amp; Professional Issues</option>
+                  </select>
+                </label>
+
+                <label class="field-group" for="setup-type-select">
+                  <span>Question Type</span>
+                  <select id="setup-type-select">
+                    <option value="all">Mixed (MCQ &amp; Identification)</option>
+                    <option value="mcq">Multiple Choice Only</option>
+                    <option value="identification">Identification Only</option>
+                  </select>
+                </label>
+
+                <label class="field-group" for="setup-count-select">
+                  <span>Item Count</span>
+                  <select id="setup-count-select">
+                    <option value="all">All Eligible Items</option>
+                    <option value="5">5 Items</option>
+                    <option value="10">10 Items</option>
+                    <option value="15">15 Items</option>
+                    <option value="25">25 Items</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="setup-meta-row">
+                <span class="stat-pill" id="setup-eligible-pill" aria-live="polite">Eligible: checking...</span>
+                <div class="setup-quick-actions">
+                  <button type="button" class="btn btn-ghost btn-sm" id="quick-review-btn">Quick Review (Short Practice)</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="open-library-from-hero-btn">Manage Banks &amp; Questions</button>
+                </div>
+              </div>
+
+              <!-- Insufficient / Zero Matches Inline Notice (S07 / T07) -->
+              <div class="inline-alert is-warning is-hidden" id="setup-alert-banner" role="alert">
+                <p id="setup-alert-text"></p>
+                <div class="inline-alert-actions">
+                  <button type="button" class="btn btn-primary btn-sm is-hidden" id="setup-use-available-btn">Use Available</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="setup-reset-filters-btn">Reset Filters</button>
+                </div>
+              </div>
+            </div>
+
             <div class="mode-grid">
+              <div class="mode-card">
+                <h3>Practice &amp; Mastery</h3>
+                <p>Untimed study mode with skip/return navigation, checked-and-locked rationales, and shuffled choices.</p>
+                <button type="button" class="btn btn-primary" data-start-mode="practice">Start Practice Run</button>
+              </div>
               <div class="mode-card">
                 <h3>Exam Simulation</h3>
                 <p>Countdown exam mode with low-time warning and auto-submit when time expires.</p>
-                <button type="button" class="btn btn-primary" data-start-mode="exam">Start Exam Simulation</button>
-              </div>
-              <div class="mode-card">
-                <h3>Practice &amp; Mastery</h3>
-                <p>Untimed study mode with immediate rationales and missed-item review support.</p>
-                <button type="button" class="btn btn-secondary" data-start-mode="practice">Start Practice Run</button>
+                <button type="button" class="btn btn-secondary" data-start-mode="exam">Start Exam Simulation</button>
               </div>
             </div>
           </div>
         </section>
 
-        <!-- VIEW 2: QUESTION STAGE -->
-        <section class="view-panel is-hidden" id="stage-view">
+        <!-- VIEW 2: LIBRARY & QUESTION EDITOR (B07 / S02–S06) -->
+        <section class="view-panel is-hidden" id="library-view" aria-labelledby="library-heading">
+          <div class="summary-card">
+            <div class="history-top">
+              <div>
+                <span class="eyebrow">Content Authoring</span>
+                <h2 id="library-heading" tabindex="-1">Question Bank Library</h2>
+              </div>
+              <div class="history-actions">
+                <button type="button" class="btn btn-primary btn-sm" id="toggle-new-bank-btn">+ New Bank</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="refresh-library-btn">Refresh</button>
+              </div>
+            </div>
+
+            <p class="helper-note is-hidden" id="library-status-note" role="status" aria-live="polite"></p>
+
+            <!-- Create Bank Form (S02 / T02) -->
+            <form class="editor-box is-hidden" id="new-bank-form" novalidate>
+              <h3>Create Question Bank</h3>
+              <div class="setup-grid">
+                <label class="field-group" for="new-bank-title">
+                  <span>Bank Name (required)</span>
+                  <input type="text" id="new-bank-title" class="text-input" placeholder="e.g., Networking Midterm Reviewer" />
+                  <span class="field-error" id="err-bank-title" role="alert"></span>
+                </label>
+
+                <label class="field-group" for="new-bank-subject">
+                  <span>Subject (optional — leave blank for standalone)</span>
+                  <input type="text" id="new-bank-subject" class="text-input" placeholder="e.g., IT 302" />
+                  <span class="field-error" id="err-bank-subject" role="alert"></span>
+                </label>
+              </div>
+
+              <label class="field-group pref-field" for="new-bank-desc">
+                <span>Description (optional)</span>
+                <input type="text" id="new-bank-desc" class="text-input" placeholder="Short description of topics covered..." />
+              </label>
+
+              <div class="editor-actions">
+                <button type="submit" class="btn btn-primary btn-sm">Save Bank</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="cancel-new-bank-btn">Cancel</button>
+              </div>
+            </form>
+
+            <!-- Bank List Panel -->
+            <div id="bank-list-panel">
+              <div class="filter-bar">
+                <label class="field-group" for="library-subject-filter">
+                  <span>Subject</span>
+                  <select id="library-subject-filter">
+                    <option value="all">All Subjects</option>
+                    <option value="__standalone__">Standalone (No Subject)</option>
+                  </select>
+                </label>
+                <label class="field-group" for="library-search-input">
+                  <span>Search Banks</span>
+                  <input type="search" id="library-search-input" class="text-input" placeholder="Search by bank name or subject..." />
+                </label>
+              </div>
+              <div class="bank-grid" id="bank-list"></div>
+            </div>
+
+            <!-- Selected Bank Detail Panel -->
+            <div class="is-hidden" id="bank-detail-panel">
+              <div class="detail-header">
+                <button type="button" class="btn btn-ghost btn-sm" id="back-to-banks-btn">← All Banks</button>
+                <div class="detail-title-group">
+                  <h3 id="detail-bank-title">Bank</h3>
+                  <span class="helper-note" id="detail-bank-meta"></span>
+                </div>
+                <div class="history-actions">
+                  <button type="button" class="btn btn-primary btn-sm" id="add-question-btn">+ Add Question</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="study-this-bank-btn">Study Bank</button>
+                </div>
+              </div>
+
+              <div class="filter-bar">
+                <label class="field-group" for="detail-status-filter">
+                  <span>Status</span>
+                  <select id="detail-status-filter">
+                    <option value="all">All Statuses</option>
+                    <option value="published">Published (Eligible)</option>
+                    <option value="draft">Drafts (Excluded from Study)</option>
+                    <option value="archived">Archived (Excluded from Study)</option>
+                  </select>
+                </label>
+                <label class="field-group" for="detail-type-filter">
+                  <span>Format</span>
+                  <select id="detail-type-filter">
+                    <option value="all">All Formats</option>
+                    <option value="mcq">Multiple Choice</option>
+                    <option value="identification">Identification</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="question-manage-list" id="bank-question-list"></div>
+            </div>
+
+            <!-- Question Editor Panel (S03–S06) -->
+            <form class="editor-box is-hidden" id="question-editor-form" novalidate>
+              <div class="detail-header">
+                <h3 id="editor-heading" tabindex="-1">New Question</h3>
+                <span class="badge badge-type" id="editor-revision-badge">Draft</span>
+              </div>
+
+              <div class="inline-alert is-warning is-hidden" id="editor-error-summary" role="alert"></div>
+
+              <div class="setup-grid">
+                <label class="field-group" for="editor-type-select">
+                  <span>Question Format</span>
+                  <select id="editor-type-select">
+                    <option value="mcq">Multiple Choice (Single Answer)</option>
+                    <option value="identification">Identification (Typed Answer)</option>
+                  </select>
+                </label>
+
+                <label class="field-group" for="editor-topic-input">
+                  <span>Topic</span>
+                  <input type="text" id="editor-topic-input" class="text-input" placeholder="e.g., Professional Ethics" />
+                </label>
+              </div>
+
+              <label class="field-group pref-field" for="editor-prompt-input">
+                <span>Question Prompt</span>
+                <textarea id="editor-prompt-input" class="text-input textarea-input" rows="3" placeholder="Write the question stem..."></textarea>
+                <span class="field-error" id="err-prompt" role="alert"></span>
+              </label>
+
+              <!-- MCQ Choices Editor -->
+              <fieldset class="editor-fieldset" id="editor-mcq-section">
+                <legend>Choices &amp; Correct Answer (Select Exactly One Key)</legend>
+                <div id="editor-choices-list" class="editor-choices-list"></div>
+                <span class="field-error" id="err-options" role="alert"></span>
+                <span class="field-error" id="err-correctChoice" role="alert"></span>
+                <button type="button" class="btn btn-ghost btn-sm" id="editor-add-choice-btn">+ Add Choice</button>
+              </fieldset>
+
+              <!-- Identification Key, Aliases & Case Sensitivity Toggle (S05) -->
+              <fieldset class="editor-fieldset is-hidden" id="editor-id-section">
+                <legend>Identification Key &amp; Matching Rules</legend>
+                <label class="field-group" for="editor-id-answer">
+                  <span>Primary Answer Key</span>
+                  <input type="text" id="editor-id-answer" class="text-input" placeholder="e.g., IoT or RA 10173" />
+                  <span class="field-error" id="err-answer" role="alert"></span>
+                </label>
+
+                <label class="field-group pref-field" for="editor-id-aliases">
+                  <span>Accepted Aliases (optional — comma or new-line separated)</span>
+                  <textarea id="editor-id-aliases" class="text-input textarea-input" rows="2" placeholder="e.g., Internet of Things, iot"></textarea>
+                </label>
+
+                <label class="toggle-row pref-field" for="editor-id-case-sensitive">
+                  <span>Enable strict case sensitivity</span>
+                  <input type="checkbox" id="editor-id-case-sensitive" />
+                </label>
+                <p class="helper-note">
+                  Outer spaces are trimmed and repeated inner spaces collapse automatically. When strict case is enabled, <code>iot</code> will not match <code>IoT</code> unless listed in Accepted Aliases.
+                </p>
+              </fieldset>
+
+              <label class="field-group pref-field" for="editor-rationale-input">
+                <span>Explanation / Rationale (optional)</span>
+                <textarea id="editor-rationale-input" class="text-input textarea-input" rows="2" placeholder="Explain why the answer is correct..."></textarea>
+              </label>
+
+              <div class="editor-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="editor-save-draft-btn">Save Draft</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="editor-preview-btn">Preview Learner View</button>
+                <button type="submit" class="btn btn-primary btn-sm" id="editor-publish-btn">Publish Question</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="editor-cancel-btn">Cancel</button>
+              </div>
+            </form>
+          </div>
+        </section>
+
+        <!-- VIEW 3: QUESTION STAGE (B08 / B09) -->
+        <section class="view-panel is-hidden" id="stage-view" aria-labelledby="q-prompt">
           <div class="timer-warning is-hidden" id="timer-banner" role="status" aria-live="polite">
             <span id="timer-banner-text">Time running low!</span>
           </div>
 
           <article class="stage-card" id="question-stage">
+            <!-- Item Navigator for Skip & Return (S09 / S23) -->
+            <nav class="item-navigator" id="item-navigator" aria-label="Question navigator"></nav>
+
             <div class="stage-meta">
               <span class="badge badge-topic" id="q-topic">Professional Ethics</span>
               <span class="badge badge-type" id="q-type">Multiple Choice</span>
+              <span class="badge badge-lock is-hidden" id="q-locked-badge">Checked &amp; Locked</span>
             </div>
 
-            <h2 class="question-prompt" id="q-prompt">Loading question...</h2>
+            <h2 class="question-prompt" id="q-prompt" tabindex="-1">Loading question...</h2>
 
             <form id="answer-form" novalidate>
-              <!-- Multiple Choice Container -->
-              <div class="options-grid" id="options-container" role="radiogroup" aria-labelledby="q-prompt">
-                <button type="button" class="option-card" data-index="0" data-key="A">
-                  <span class="option-letter">A</span>
-                  <span class="option-shortcut">1 / Q</span>
-                  <span class="option-text">Option A</span>
-                </button>
-                <button type="button" class="option-card" data-index="1" data-key="B">
-                  <span class="option-letter">B</span>
-                  <span class="option-shortcut">2 / W</span>
-                  <span class="option-text">Option B</span>
-                </button>
-                <button type="button" class="option-card" data-index="2" data-key="C">
-                  <span class="option-letter">C</span>
-                  <span class="option-shortcut">3 / E</span>
-                  <span class="option-text">Option C</span>
-                </button>
-                <button type="button" class="option-card" data-index="3" data-key="D">
-                  <span class="option-letter">D</span>
-                  <span class="option-shortcut">4 / R</span>
-                  <span class="option-text">Option D</span>
-                </button>
-              </div>
+              <!-- Dynamic Multiple Choice Container (2–6 shuffled choices keyed by choiceId) -->
+              <div class="options-grid" id="options-container" role="radiogroup" aria-labelledby="q-prompt"></div>
 
               <!-- Identification Input Container -->
               <div class="id-input-group is-hidden" id="identification-container">
@@ -171,13 +389,15 @@
               <div class="confirm-banner is-hidden" id="confirm-banner" role="alert">
                 <p id="confirm-text">Are you sure you want to submit this answer?</p>
                 <div class="confirm-actions">
-                  <button type="button" class="btn btn-primary btn-sm" id="confirm-yes-btn">Yes, Submit</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="confirm-yes-btn">Yes, Check Answer</button>
                   <button type="button" class="btn btn-ghost btn-sm" id="confirm-edit-btn">Edit Answer</button>
                 </div>
               </div>
 
               <div class="stage-actions">
-                <button type="submit" class="btn btn-primary" id="submit-answer-btn">Submit Answer</button>
+                <button type="submit" class="btn btn-primary" id="submit-answer-btn">Check Answer</button>
+                <button type="button" class="btn btn-secondary" id="skip-question-btn">Skip for Now</button>
+                <button type="button" class="btn btn-ghost" id="finish-early-btn">Finish Session</button>
               </div>
             </form>
 
@@ -193,11 +413,11 @@
           </article>
         </section>
 
-        <!-- VIEW 3: SUMMARY SCREEN -->
-        <section class="view-panel is-hidden" id="summary-view">
+        <!-- VIEW 4: SUMMARY SCREEN (S13) -->
+        <section class="view-panel is-hidden" id="summary-view" aria-labelledby="summary-heading">
           <div class="summary-card">
             <span class="eyebrow">Run Complete</span>
-            <h2>Performance Breakdown</h2>
+            <h2 id="summary-heading" tabindex="-1">Performance Breakdown</h2>
             <div class="summary-metrics">
               <div class="metric-box">
                 <span class="metric-value" id="sum-score">0 / 0</span>
@@ -208,13 +428,17 @@
                 <span class="metric-label">Accuracy</span>
               </div>
               <div class="metric-box">
+                <span class="metric-value" id="sum-breakdown">0C · 0W · 0B</span>
+                <span class="metric-label">Correct · Wrong · Blank</span>
+              </div>
+              <div class="metric-box">
                 <span class="metric-value" id="sum-time">00:00</span>
                 <span class="metric-label">Time Elapsed</span>
               </div>
             </div>
 
             <div class="missed-section">
-              <h3>Review Missed Items</h3>
+              <h3>Review Items (Wrong &amp; Blank)</h3>
               <ul class="missed-list" id="missed-list"></ul>
             </div>
 
@@ -226,17 +450,17 @@
           </div>
         </section>
 
-        <!-- VIEW 4: PAST RUNS HISTORY -->
-        <section class="view-panel is-hidden" id="history-view">
+        <!-- VIEW 5: PAST RUNS HISTORY -->
+        <section class="view-panel is-hidden" id="history-view" aria-labelledby="history-heading">
           <div class="summary-card">
             <div class="history-top">
               <div>
                 <span class="eyebrow">Saved Attempts</span>
-                <h2>Past Runs History</h2>
+                <h2 id="history-heading" tabindex="-1">Past Runs History</h2>
               </div>
               <div class="history-actions">
-                <button type="button" class="btn btn-secondary btn-sm" id="export-json-btn">Export JSON</button>
-                <button type="button" class="btn btn-secondary btn-sm" id="export-csv-btn">Export CSV</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="export-json-btn">Export Summary JSON</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="export-csv-btn">Export Summary CSV</button>
                 <button type="button" class="btn btn-ghost btn-sm" id="refresh-history-btn">Refresh</button>
                 <button type="button" class="btn btn-danger btn-sm" id="clear-history-btn">Clear History</button>
               </div>
@@ -248,6 +472,38 @@
           </div>
         </section>
       </main>
+    </div>
+  </div>
+
+  <!-- Learner Preview Modal (S03 — creates no attempt) -->
+  <div class="modal-backdrop is-hidden" id="preview-modal" role="dialog" aria-modal="true" aria-labelledby="preview-modal-title">
+    <div class="modal-card">
+      <div class="detail-header">
+        <h3 id="preview-modal-title">Learner Preview (No Attempt Recorded)</h3>
+        <button type="button" class="icon-btn" id="preview-close-btn" aria-label="Close preview">✕</button>
+      </div>
+      <div class="stage-meta">
+        <span class="badge badge-topic" id="preview-topic"></span>
+        <span class="badge badge-type" id="preview-type"></span>
+      </div>
+      <p class="question-prompt" id="preview-prompt"></p>
+      <div id="preview-body"></div>
+      <p class="helper-note" id="preview-rationale"></p>
+      <div class="editor-actions">
+        <button type="button" class="btn btn-primary btn-sm" id="preview-done-btn">Close Preview</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Finish Confirmation Modal (S12 — focuses safe Return action) -->
+  <div class="modal-backdrop is-hidden" id="finish-modal" role="dialog" aria-modal="true" aria-labelledby="finish-modal-title">
+    <div class="modal-card">
+      <h3 id="finish-modal-title">Finish Session?</h3>
+      <p id="finish-modal-message"></p>
+      <div class="editor-actions">
+        <button type="button" class="btn btn-secondary" id="finish-cancel-btn">Return to Session</button>
+        <button type="button" class="btn btn-primary" id="finish-confirm-btn">Confirm &amp; Finish</button>
+      </div>
     </div>
   </div>
 

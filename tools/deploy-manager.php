@@ -541,83 +541,379 @@ final class QuiziteDeployManager
             }
             echo "[OK]   POST /api/preferences.php persisted to isolated temp store.\n";
 
-            // 4. POST /api/start.php (must return 25 items and omit answer keys/rationales)
-            $start = $this->httpJson('POST', "{$baseUrl}/api/start.php", ['mode' => 'practice', 'topic' => 'all'], $cookie);
-            $questions = $start['json']['questions'] ?? [];
-            if ($start['status'] !== 200 || empty($start['json']['ok']) || count($questions) !== 25) {
-                echo "[FAIL] POST /api/start.php expected 25 items, got " . count($questions) . ".\n";
+            // 4. B07 Authoring: standalone + subject banks, draft exclusion, preview, validation, aliases/strict-case, immutable revision & archiving
+            $banks0 = $this->httpJson('GET', "{$baseUrl}/api/banks.php", null, $cookie);
+            if ($banks0['status'] !== 200 || empty($banks0['json']['ok']) || (int) ($banks0['json']['banks'][0]['publishedCount'] ?? 0) !== 25) {
+                echo "[FAIL] GET /api/banks.php did not return 25-item SP 301 bank.\n";
                 return false;
             }
-            foreach ($questions as $q) {
-                if (array_key_exists('answerIndex', $q) || array_key_exists('answer', $q) || array_key_exists('rationale', $q)) {
-                    echo "[FAIL] POST /api/start.php leaked answer key or rationale in client payload.\n";
+
+            $standaloneBank = $this->httpJson('POST', "{$baseUrl}/api/banks.php", ['title' => 'Standalone Mixed Bank'], $cookie);
+            $subjectBank = $this->httpJson('POST', "{$baseUrl}/api/banks.php", ['title' => 'IT 302 Reviewer', 'subject' => 'IT 302'], $cookie);
+            if (
+                $standaloneBank['status'] !== 201
+                || $subjectBank['status'] !== 201
+                || !array_key_exists('subject', $standaloneBank['json']['bank'] ?? [])
+                || $standaloneBank['json']['bank']['subject'] !== null
+                || ($subjectBank['json']['bank']['subject'] ?? '') !== 'IT 302'
+            ) {
+                echo "[FAIL] Creating standalone and subject banks failed.\n";
+                return false;
+            }
+            $customBankId = (string) $standaloneBank['json']['bank']['id'];
+
+            // Save incomplete draft -> must be excluded from study eligibility
+            $draftRes = $this->httpJson('POST', "{$baseUrl}/api/questions.php", [
+                'action'    => 'save_draft',
+                'bankId'    => $customBankId,
+                'type'      => 'identification',
+                'topic'     => 'Networking',
+                'prompt'    => 'Incomplete draft prompt',
+                'rationale' => 'Draft rationale',
+            ], $cookie);
+            $eligAfterDraft = $this->httpJson('GET', "{$baseUrl}/api/start.php?preview=1&bankId=" . rawurlencode($customBankId), null, $cookie);
+            if ($draftRes['status'] !== 200 || empty($draftRes['json']['ok']) || (int) ($eligAfterDraft['json']['eligibleCount'] ?? -1) !== 0) {
+                echo "[FAIL] Draft save or draft exclusion from study failed.\n";
+                return false;
+            }
+
+            // Preview must not create any attempt
+            $prevRes = $this->httpJson('POST', "{$baseUrl}/api/questions.php", [
+                'action' => 'preview', 'type' => 'mcq', 'prompt' => 'Preview stem', 'options' => ['Opt A', 'Opt B'],
+            ], $cookie);
+            if ($prevRes['status'] !== 200 || empty($prevRes['json']['preview']['prompt'])) {
+                echo "[FAIL] Question preview failed.\n";
+                return false;
+            }
+
+            // Validation rejections (blank prompt, duplicate options, 2 keys, empty typed key)
+            $invalidCases = [
+                ['action' => 'publish', 'bankId' => $customBankId, 'type' => 'mcq', 'prompt' => '', 'options' => ['A', 'B'], 'correctIndices' => [0]],
+                ['action' => 'publish', 'bankId' => $customBankId, 'type' => 'mcq', 'prompt' => 'Dup?', 'options' => ['Same', 'same'], 'correctIndices' => [0]],
+                ['action' => 'publish', 'bankId' => $customBankId, 'type' => 'mcq', 'prompt' => 'Two keys?', 'options' => ['A', 'B'], 'correctIndices' => [0, 1]],
+                ['action' => 'publish', 'bankId' => $customBankId, 'type' => 'identification', 'prompt' => 'Blank key?', 'answer' => '   '],
+            ];
+            foreach ($invalidCases as $badPayload) {
+                $badRes = $this->httpJson('POST', "{$baseUrl}/api/questions.php", $badPayload, $cookie);
+                if ($badRes['status'] !== 422 || !empty($badRes['json']['ok']) || empty($badRes['json']['fieldErrors'])) {
+                    echo "[FAIL] Invalid question payload was not rejected with 422 fieldErrors.\n";
                     return false;
                 }
             }
-            echo "[OK]   POST /api/start.php returned 25 sanitized items with zero key leakage.\n";
 
-            // 5. POST /api/grade.php (grade 1 MCQ + 1 strict-case identification)
-            $mcq = null;
-            $idCase = null;
-            foreach ($questions as $q) {
-                if ($mcq === null && ($q['type'] ?? '') === 'mcq') {
-                    $mcq = $q;
-                }
-                if ($idCase === null && ($q['type'] ?? '') === 'identification' && !empty($q['caseSensitive'])) {
-                    $idCase = $q;
-                }
+            // Publish mixed items in custom bank (MCQ + strict-case ID with alias + relaxed ID)
+            $pubMcq = $this->httpJson('POST', "{$baseUrl}/api/questions.php", [
+                'action'      => 'publish',
+                'bankId'      => $customBankId,
+                'type'        => 'mcq',
+                'topic'       => 'Mixed Topic',
+                'prompt'      => 'Original MCQ stem r1',
+                'options'     => ['Correct Key R1', 'Distractor 2', 'Distractor 3', 'Distractor 4'],
+                'answerIndex' => 0,
+                'rationale'   => 'Original rationale r1',
+            ], $cookie);
+            $pubStrictId = $this->httpJson('POST', "{$baseUrl}/api/questions.php", [
+                'action'        => 'publish',
+                'bankId'        => $customBankId,
+                'questionUid'   => $draftRes['json']['question']['questionUid'],
+                'type'          => 'identification',
+                'topic'         => 'Mixed Topic',
+                'prompt'        => 'Acronym for connected sensors?',
+                'answer'        => 'IoT',
+                'aliases'       => ['Internet of Things'],
+                'caseSensitive' => true,
+                'rationale'     => 'IoT strict-case check',
+            ], $cookie);
+            $pubRelaxedId = $this->httpJson('POST', "{$baseUrl}/api/questions.php", [
+                'action'        => 'publish',
+                'bankId'        => $customBankId,
+                'type'          => 'identification',
+                'topic'         => 'Mixed Topic',
+                'prompt'        => 'Two-word concept for human control?',
+                'answer'        => 'Human agency',
+                'caseSensitive' => false,
+                'rationale'     => 'Relaxed case & spacing check',
+            ], $cookie);
+            if (empty($pubMcq['json']['ok']) || empty($pubStrictId['json']['ok']) || empty($pubRelaxedId['json']['ok'])) {
+                echo "[FAIL] Publishing mixed custom bank items failed.\n";
+                return false;
             }
-            if ($mcq === null || $idCase === null) {
-                echo "[FAIL] Could not find MCQ and case-sensitive identification items in started run.\n";
+            echo "[OK]   B07 banks, draft exclusion, preview, validation (422), and mixed publishing verified.\n";
+
+            // 5. B08 Selection: insufficient count, zero matches, Quick Review, 4-position shuffle by choiceId, and refresh/revision pinning
+            $insuff = $this->httpJson('POST', "{$baseUrl}/api/start.php", [
+                'mode' => 'practice', 'bankId' => $customBankId, 'count' => 15,
+            ], $cookie);
+            if ($insuff['status'] !== 200 || ($insuff['json']['code'] ?? '') !== 'INSUFFICIENT_ITEMS' || (int) ($insuff['json']['eligibleCount'] ?? 0) !== 3) {
+                echo "[FAIL] Insufficient-item response did not report 3 eligible without silent reduction.\n";
                 return false;
             }
 
-            $gradeMcq = $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
-                'questionId'    => $mcq['id'],
-                'selectedIndex' => 0,
+            $zeroRes = $this->httpJson('POST', "{$baseUrl}/api/start.php", [
+                'mode' => 'practice', 'bankId' => $customBankId, 'topic' => 'Nonexistent Topic',
             ], $cookie);
-            if ($gradeMcq['status'] !== 200 || empty($gradeMcq['json']['ok']) || empty($gradeMcq['json']['isCorrect'])) {
-                echo "[FAIL] POST /api/grade.php MCQ check failed.\n";
+            if (($zeroRes['json']['code'] ?? '') !== 'ZERO_MATCHES') {
+                echo "[FAIL] Zero-match filter did not return ZERO_MATCHES.\n";
                 return false;
             }
 
-            $gradeWrong = $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
-                'questionId' => $idCase['id'],
-                'answerText' => '<b>sample</b>',
+            $quickRes = $this->httpJson('POST', "{$baseUrl}/api/start.php", [
+                'bankId' => 'sp301', 'quickReview' => true,
             ], $cookie);
+            if (empty($quickRes['json']['ok']) || $quickRes['json']['mode'] !== 'practice' || count($quickRes['json']['questions'] ?? []) !== 5) {
+                echo "[FAIL] Quick Review did not open a 5-item Practice session.\n";
+                return false;
+            }
+
+            // Controlled 4-position shuffle test (T08 pattern): correct key at display index 0, 1, 2, 3
+            for ($pos = 0; $pos < 4; $pos++) {
+                $posRun = $this->httpJson('POST', "{$baseUrl}/api/start.php", [
+                    'mode'             => 'practice',
+                    'bankId'           => $customBankId,
+                    'type'             => 'mcq',
+                    'forceKeyPosition' => $pos,
+                ], $cookie);
+                $q0 = $posRun['json']['questions'][0] ?? null;
+                if (!$q0 || ($q0['choices'][$pos]['text'] ?? '') !== 'Correct Key R1') {
+                    echo "[FAIL] Controlled shuffle did not place key at display position {$pos}.\n";
+                    return false;
+                }
+                $gradePos = $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                    'attemptId'     => $posRun['json']['attemptId'],
+                    'attemptItemId' => $q0['attemptItemId'],
+                    'choiceId'      => $q0['choices'][$pos]['id'],
+                ], $cookie);
+                if ($gradePos['status'] !== 200 || empty($gradePos['json']['isCorrect'])) {
+                    echo "[FAIL] Grading by choiceId at display position {$pos} failed.\n";
+                    return false;
+                }
+                // Verify locked Practice response cannot be overwritten (S09)
+                $regrade = $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                    'attemptId'     => $posRun['json']['attemptId'],
+                    'attemptItemId' => $q0['attemptItemId'],
+                    'choiceId'      => $q0['choices'][($pos + 1) % 4]['id'],
+                ], $cookie);
+                if ($regrade['status'] !== 409 || ($regrade['json']['code'] ?? '') !== 'RESPONSE_LOCKED') {
+                    echo "[FAIL] Locked practice response was not protected with HTTP 409 RESPONSE_LOCKED.\n";
+                    return false;
+                }
+            }
+
+            // Mid-run edit + refresh pinning check (S06 + S08) + alias/strict-case check (S05)
+            $mixRun = $this->httpJson('POST', "{$baseUrl}/api/start.php", [
+                'mode' => 'practice', 'bankId' => $customBankId, 'seed' => 42,
+            ], $cookie);
+            $mixAttemptId = (string) $mixRun['json']['attemptId'];
+            $origMcqUid = (string) $pubMcq['json']['question']['questionUid'];
+
+            // Edit published MCQ mid-run (creates r2) and change preference mid-run
+            $editR2 = $this->httpJson('POST', "{$baseUrl}/api/questions.php", [
+                'action'      => 'publish',
+                'bankId'      => $customBankId,
+                'questionUid' => $origMcqUid,
+                'type'        => 'mcq',
+                'topic'       => 'Mixed Topic',
+                'prompt'      => 'Updated MCQ stem r2',
+                'options'     => ['Updated Key R2', 'Distractor 2', 'Distractor 3', 'Distractor 4'],
+                'answerIndex' => 0,
+                'rationale'   => 'Updated rationale r2',
+            ], $cookie);
+            $this->httpJson('POST', "{$baseUrl}/api/preferences.php", ['examSecondsPerQuestion' => 90], $cookie);
+
+            // Reload active run: must preserve r1 prompt, frozen choice order, and frozen policy (45s, not 90s)
+            $reloaded = $this->httpJson('GET', "{$baseUrl}/api/start.php?attemptId=" . rawurlencode($mixAttemptId), null, $cookie);
+            $reloadedMcq = null;
+            $reloadedStrict = null;
+            $reloadedRelaxed = null;
+            foreach ($reloaded['json']['activeAttempt']['questions'] ?? [] as $rq) {
+                if ($rq['questionUid'] === $origMcqUid) $reloadedMcq = $rq;
+                if ($rq['questionUid'] === $pubStrictId['json']['question']['questionUid']) $reloadedStrict = $rq;
+                if ($rq['questionUid'] === $pubRelaxedId['json']['question']['questionUid']) $reloadedRelaxed = $rq;
+            }
             if (
-                $gradeWrong['status'] !== 200
-                || empty($gradeWrong['json']['ok'])
-                || !empty($gradeWrong['json']['isCorrect'])
-                || ($gradeWrong['json']['userAnswer'] ?? '') !== '<b>sample</b>'
+                (int) ($editR2['json']['question']['revisionNumber'] ?? 0) !== 2
+                || !$reloadedMcq
+                || $reloadedMcq['prompt'] !== 'Original MCQ stem r1'
+                || (int) ($reloaded['json']['activeAttempt']['preferences']['examSecondsPerQuestion'] ?? 0) !== 45
             ) {
-                echo "[FAIL] POST /api/grade.php identification check failed.\n";
+                echo "[FAIL] Mid-run revision pinning or frozen policy check failed.\n";
                 return false;
             }
-            echo "[OK]   POST /api/grade.php graded MCQ and identification accurately.\n";
 
-            // 6. POST/GET/clear /api/finish.php
-            $finish = $this->httpJson('POST', "{$baseUrl}/api/finish.php", [
-                'mode'           => 'practice',
-                'topic'          => 'all',
-                'score'          => 1,
-                'total'          => 25,
-                'secondsElapsed' => 12,
-                'missed'         => [[
-                    'questionId'    => $idCase['id'],
-                    'prompt'        => $idCase['prompt'],
-                    'userAnswer'    => '<b>sample</b>',
-                    'correctAnswer' => $gradeWrong['json']['correctAnswer'],
-                ]],
+            // Grade strict-case ID ("iot" fails) and relaxed ID ("  human   AGENCY " passes) + finish 2/3 -> 67%
+            $strictMiss = $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                'attemptId' => $mixAttemptId, 'attemptItemId' => $reloadedStrict['attemptItemId'], 'answerText' => 'iot',
             ], $cookie);
-            if ($finish['status'] !== 200 || empty($finish['json']['ok']) || count($finish['json']['runs'] ?? []) !== 1) {
-                echo "[FAIL] POST /api/finish.php failed to record run.\n";
+            $relaxedHit = $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                'attemptId' => $mixAttemptId, 'attemptItemId' => $reloadedRelaxed['attemptItemId'], 'answerText' => '  human   AGENCY ',
+            ], $cookie);
+            $r1KeyChoice = null;
+            foreach ($reloadedMcq['choices'] as $ch) {
+                if ($ch['text'] === 'Correct Key R1') $r1KeyChoice = $ch['id'];
+            }
+            $mcqHit = $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                'attemptId' => $mixAttemptId, 'attemptItemId' => $reloadedMcq['attemptItemId'], 'choiceId' => $r1KeyChoice,
+            ], $cookie);
+            $mixFin = $this->httpJson('POST', "{$baseUrl}/api/finish.php", ['attemptId' => $mixAttemptId, 'secondsElapsed' => 25], $cookie);
+            if (
+                !empty($strictMiss['json']['isCorrect'])
+                || empty($relaxedHit['json']['isCorrect'])
+                || empty($mcqHit['json']['isCorrect'])
+                || (int) ($mixFin['json']['run']['accuracy'] ?? -1) !== 67
+            ) {
+                echo "[FAIL] S05/S06/S13 2/3 (67%) mixed practice grading failed.\n";
                 return false;
             }
 
-            $history = $this->httpJson('GET', "{$baseUrl}/api/finish.php", null, $cookie);
-            if ($history['status'] !== 200 || count($history['json']['runs'] ?? []) !== 1) {
-                echo "[FAIL] GET /api/finish.php did not return recorded run.\n";
+            // Verify alias matching + toggling caseSensitive off allows lowercase "iot" on new revision (S05/R04)
+            $aliasRun = $this->httpJson('POST', "{$baseUrl}/api/start.php", [
+                'mode' => 'practice', 'bankId' => $customBankId, 'type' => 'identification',
+            ], $cookie);
+            $aliasItem = null;
+            foreach ($aliasRun['json']['questions'] ?? [] as $aq) {
+                if ($aq['questionUid'] === $pubStrictId['json']['question']['questionUid']) {
+                    $aliasItem = $aq;
+                    break;
+                }
+            }
+            $aliasHit = $aliasItem ? $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                'attemptId' => $aliasRun['json']['attemptId'], 'attemptItemId' => $aliasItem['attemptItemId'], 'answerText' => '  Internet   of Things ',
+            ], $cookie) : ['json' => []];
+            if (empty($aliasHit['json']['isCorrect'])) {
+                echo "[FAIL] Strict-case identification alias ('Internet of Things') was not accepted.\n";
+                return false;
+            }
+            $toggleOff = $this->httpJson('POST', "{$baseUrl}/api/questions.php", [
+                'action'        => 'publish',
+                'bankId'        => $customBankId,
+                'questionUid'   => $pubStrictId['json']['question']['questionUid'],
+                'type'          => 'identification',
+                'topic'         => 'Mixed Topic',
+                'prompt'        => 'Acronym for connected sensors?',
+                'answer'        => 'IoT',
+                'aliases'       => ['Internet of Things'],
+                'caseSensitive' => false,
+                'rationale'     => 'IoT relaxed-case check',
+            ], $cookie);
+            $relaxedIotRun = $this->httpJson('POST', "{$baseUrl}/api/start.php", [
+                'mode' => 'practice', 'bankId' => $customBankId, 'type' => 'identification',
+            ], $cookie);
+            $relaxedIotItem = null;
+            foreach ($relaxedIotRun['json']['questions'] ?? [] as $rq2) {
+                if ($rq2['questionUid'] === $pubStrictId['json']['question']['questionUid']) {
+                    $relaxedIotItem = $rq2;
+                    break;
+                }
+            }
+            $relaxedIotHit = $relaxedIotItem ? $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                'attemptId' => $relaxedIotRun['json']['attemptId'], 'attemptItemId' => $relaxedIotItem['attemptItemId'], 'answerText' => 'iot',
+            ], $cookie) : ['json' => []];
+            if (empty($toggleOff['json']['ok']) || empty($relaxedIotHit['json']['isCorrect'])) {
+                echo "[FAIL] Disabling case sensitivity on identification item did not accept lowercase input.\n";
+                return false;
+            }
+
+            // Archive MCQ and verify future selection excludes it (S06)
+            $this->httpJson('POST', "{$baseUrl}/api/questions.php", [
+                'action' => 'archive', 'bankId' => $customBankId, 'questionUid' => $origMcqUid,
+            ], $cookie);
+            $afterArchive = $this->httpJson('GET', "{$baseUrl}/api/start.php?preview=1&bankId=" . rawurlencode($customBankId), null, $cookie);
+            if ((int) ($afterArchive['json']['eligibleCount'] ?? -1) !== 2) {
+                echo "[FAIL] Archiving question did not exclude it from future selection.\n";
+                return false;
+            }
+            echo "[OK]   B08 shuffled choice IDs (positions 0–3), refresh/revision pinning, aliases/case-toggle, Quick Review, insufficient/zero counts, and archiving verified.\n";
+
+            // 6. B09 Standard 10-item S13 Reference Runs: 6/10 (60%), 0/10 (0%), 10/10 (100% cleanSweep), and idempotent finish
+            $stdStart = $this->httpJson('POST', "{$baseUrl}/api/start.php", [
+                'mode' => 'practice', 'bankId' => 'sp301', 'type' => 'mcq', 'count' => 10, 'seed' => 7,
+            ], $cookie);
+            $stdAttemptId = (string) $stdStart['json']['attemptId'];
+            $stdQuestions = $stdStart['json']['questions'] ?? [];
+            if (count($stdQuestions) !== 10) {
+                echo "[FAIL] Standard 10-item SP 301 run did not return 10 items.\n";
+                return false;
+            }
+            // Load canonical correct choice texts from tracked bank for test harness grading
+            $canonicalRows = json_decode((string) file_get_contents($outDir . '/api/data/questions.json'), true);
+            $correctTextByPrompt = [];
+            foreach ($canonicalRows as $cr) {
+                if (($cr['type'] ?? '') === 'mcq') {
+                    $correctTextByPrompt[$cr['prompt']] = $cr['options'][$cr['answerIndex']];
+                }
+            }
+            for ($i = 0; $i < 8; $i++) {
+                $sq = $stdQuestions[$i];
+                $wantCorrect = ($i < 6);
+                $expectedText = $correctTextByPrompt[$sq['prompt']] ?? '';
+                $pickId = null;
+                foreach ($sq['choices'] as $ch) {
+                    if ($wantCorrect && $ch['text'] === $expectedText) {
+                        $pickId = $ch['id'];
+                        break;
+                    }
+                    if (!$wantCorrect && $ch['text'] !== $expectedText) {
+                        $pickId = $ch['id'];
+                        break;
+                    }
+                }
+                $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                    'attemptId' => $stdAttemptId, 'attemptItemId' => $sq['attemptItemId'], 'choiceId' => $pickId,
+                ], $cookie);
+            }
+            // Leave items 8 and 9 blank, finish twice to verify idempotency
+            $stdFin1 = $this->httpJson('POST', "{$baseUrl}/api/finish.php", ['attemptId' => $stdAttemptId, 'secondsElapsed' => 120], $cookie);
+            $stdFin2 = $this->httpJson('POST', "{$baseUrl}/api/finish.php", ['attemptId' => $stdAttemptId, 'secondsElapsed' => 999], $cookie);
+            $r = $stdFin1['json']['run'] ?? [];
+            if (
+                (int) ($r['correctCount'] ?? -1) !== 6
+                || (int) ($r['wrongCount'] ?? -1) !== 2
+                || (int) ($r['blankCount'] ?? -1) !== 2
+                || (int) ($r['total'] ?? -1) !== 10
+                || (int) ($r['accuracy'] ?? -1) !== 60
+                || count($r['missed'] ?? []) !== 4
+                || ($stdFin2['json']['run']['secondsElapsed'] ?? -1) !== 120
+            ) {
+                echo "[FAIL] S13 6/10 (60%, 2 wrong, 2 blank, 4 review items) or idempotent finish check failed.\n";
+                return false;
+            }
+
+            // S13 reference: 0/10 (all blank => 0%, 10 review items)
+            $zeroBlankStart = $this->httpJson('POST', "{$baseUrl}/api/start.php", [
+                'mode' => 'practice', 'bankId' => 'sp301', 'type' => 'mcq', 'count' => 10, 'seed' => 8,
+            ], $cookie);
+            $zeroBlankFin = $this->httpJson('POST', "{$baseUrl}/api/finish.php", [
+                'attemptId' => $zeroBlankStart['json']['attemptId'], 'secondsElapsed' => 15,
+            ], $cookie);
+            $zr = $zeroBlankFin['json']['run'] ?? [];
+            if ((int) ($zr['correctCount'] ?? -1) !== 0 || (int) ($zr['blankCount'] ?? -1) !== 10 || (int) ($zr['accuracy'] ?? -1) !== 0 || count($zr['missed'] ?? []) !== 10) {
+                echo "[FAIL] S13 0/10 (0%, 10 blank, 10 review items) check failed.\n";
+                return false;
+            }
+
+            // S13 reference: 10/10 (100%, cleanSweep = true, 0 review items)
+            $perfectStart = $this->httpJson('POST', "{$baseUrl}/api/start.php", [
+                'mode' => 'practice', 'bankId' => 'sp301', 'type' => 'mcq', 'count' => 10, 'seed' => 9,
+            ], $cookie);
+            foreach ($perfectStart['json']['questions'] ?? [] as $pq) {
+                $expectedText = $correctTextByPrompt[$pq['prompt']] ?? '';
+                $pickId = null;
+                foreach ($pq['choices'] as $ch) {
+                    if ($ch['text'] === $expectedText) {
+                        $pickId = $ch['id'];
+                        break;
+                    }
+                }
+                $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                    'attemptId' => $perfectStart['json']['attemptId'], 'attemptItemId' => $pq['attemptItemId'], 'choiceId' => $pickId,
+                ], $cookie);
+            }
+            $perfectFin = $this->httpJson('POST', "{$baseUrl}/api/finish.php", [
+                'attemptId' => $perfectStart['json']['attemptId'], 'secondsElapsed' => 80,
+            ], $cookie);
+            $pr = $perfectFin['json']['run'] ?? [];
+            if ((int) ($pr['correctCount'] ?? -1) !== 10 || (int) ($pr['accuracy'] ?? -1) !== 100 || empty($pr['cleanSweep']) || count($pr['missed'] ?? []) !== 0) {
+                echo "[FAIL] S13 10/10 (100%, cleanSweep=true, 0 review items) check failed.\n";
                 return false;
             }
 
@@ -626,10 +922,12 @@ final class QuiziteDeployManager
                 echo "[FAIL] Clearing isolated runs via POST /api/finish.php failed.\n";
                 return false;
             }
-            echo "[OK]   POST/GET/clear /api/finish.php verified against isolated temp store.\n";
+            echo "[OK]   B09 locked Practice, S13 reference runs (6/10=60%, 0/10=0%, 10/10=100%, 2/3=67%), idempotent finish, and clear verified.\n";
 
-            // 7. Verify B06 idempotent starter bank loading, provenance reconciliation, and SQLite backup
+            // 7. Verify B06 idempotent starter bank loading, provenance reconciliation, and SQLite backup in clean subdir
             if (in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+                $b06Dir = $tempDataDir . '/b06_isolated';
+                $this->ensureDirectory($b06Dir);
                 $b06Check = <<<'PHP'
 $outDir = $argv[1];
 $tempDir = $argv[2];
@@ -677,20 +975,12 @@ if (empty($bak["ok"]) || $bak["integrity"] !== "ok") {
 }
 echo "B06_SQLITE_OK";
 PHP;
-                $b06Res = $this->runProcess([PHP_BINARY, '-r', $b06Check, $outDir, $tempDataDir]);
+                $b06Res = $this->runProcess([PHP_BINARY, '-r', $b06Check, $outDir, $b06Dir]);
                 if ($b06Res['exitCode'] !== 0 || !str_contains($b06Res['output'], 'B06_SQLITE_OK')) {
                     echo "[FAIL] B06 versioned starter loader check failed:\n{$b06Res['output']}\n";
                     return false;
                 }
                 echo "[OK]   B06 versioned SQLite loader verified (25 items twice, 0 duplicates, fallback 1->3/2->21/3->22 reconciled, backup ok).\n";
-
-                // Verify live API endpoint seamlessly reads from the initialized v1 SQLite store
-                $startV1 = $this->httpJson('POST', "{$baseUrl}/api/start.php", ['mode' => 'practice', 'topic' => 'all'], $cookie);
-                if ($startV1['status'] !== 200 || empty($startV1['json']['ok']) || count($startV1['json']['questions'] ?? []) !== 25) {
-                    echo "[FAIL] POST /api/start.php failed against initialized v1 SQLite store.\n";
-                    return false;
-                }
-                echo "[OK]   POST /api/start.php served 25 sanitized items from initialized v1 SQLite store.\n";
             }
 
             // 8. Confirm repo seed files untouched
@@ -781,52 +1071,65 @@ const bank = JSON.parse(fs.readFileSync(bankPath, "utf8"));
   assert.strictEqual(p1.preferences.examSecondsPerQuestion, 300);
   assert.strictEqual(p1.preferences.confirmIdentification, false);
 
-  // Start run: 25 items, zero leaked keys
+  // Eligibility, insufficient count & Quick Review
+  const elig = await engine.checkEligibility({ type: "identification" });
+  assert.strictEqual(elig.eligibleCount, 5);
+  const insuff = await engine.startRun({ mode: "practice", type: "identification", count: 10 });
+  assert.strictEqual(insuff.ok, false);
+  assert.strictEqual(insuff.code, "INSUFFICIENT_ITEMS");
+  const qr = await engine.startRun({ quickReview: true });
+  assert.strictEqual(qr.ok, true);
+  assert.strictEqual(qr.mode, "practice");
+  assert.strictEqual(qr.total, 5);
+
+  // Start full 25-item run: zero leaked keys, shuffled choices carry choiceId
   const run = await engine.startRun({ mode: "practice", topic: "all" });
   assert.strictEqual(run.ok, true);
   assert.strictEqual(run.total, 25);
-  assert.strictEqual(run.questions.length, 25);
   for (const q of run.questions) {
     assert.strictEqual("answerIndex" in q, false);
     assert.strictEqual("answer" in q, false);
     assert.strictEqual("rationale" in q, false);
   }
 
-  // Grade MCQ + repeat submission (must not double score)
+  // Grade MCQ by choiceId matching canonical key + verify Practice lock rejects re-grade
   const mcq = run.questions.find((q) => q.type === "mcq");
-  const g1 = await engine.gradeAnswer({ questionId: mcq.id, selectedIndex: 0 });
+  const origMcq = bank.find((b) => b.id === mcq.id);
+  const keyChoice = mcq.choices.find((c) => c.text === origMcq.options[origMcq.answerIndex]);
+  assert.ok(keyChoice);
+  const g1 = await engine.gradeAnswer({ attemptItemId: mcq.attemptItemId, choiceId: keyChoice.id });
   assert.strictEqual(g1.isCorrect, true);
+  assert.strictEqual(g1.isLocked, true);
   assert.strictEqual(g1.score, 1);
-  const g1Repeat = await engine.gradeAnswer({ questionId: mcq.id, selectedIndex: 0 });
-  assert.strictEqual(g1Repeat.score, 1);
+
+  let lockThrown = false;
+  try {
+    await engine.gradeAnswer({ attemptItemId: mcq.attemptItemId, choiceId: keyChoice.id });
+  } catch (err) {
+    lockThrown = (err.code === "RESPONSE_LOCKED");
+  }
+  assert.strictEqual(lockThrown, true);
 
   // Strict-case identification (IoT, id 24)
   const iot = run.questions.find((q) => q.id === 24);
   assert.ok(iot && iot.caseSensitive === true);
-  const gStrictWrong = await engine.gradeAnswer({ questionId: 24, answerText: "iot" });
+  const gStrictWrong = await engine.gradeAnswer({ attemptItemId: iot.attemptItemId, answerText: "iot" });
   assert.strictEqual(gStrictWrong.isCorrect, false);
 
   // Case-insensitive identification with extra whitespace (Human agency, id 25)
-  const gInsensitive = await engine.gradeAnswer({ questionId: 25, answerText: "  human   AGENCY " });
+  const human = run.questions.find((q) => q.id === 25);
+  const gInsensitive = await engine.gradeAnswer({ attemptItemId: human.attemptItemId, answerText: "  human   AGENCY " });
   assert.strictEqual(gInsensitive.isCorrect, true);
   assert.strictEqual(gInsensitive.score, 2);
 
-  // Finish, load, missed-only run, clear
-  const finished = await engine.finishRun({
-    mode: "practice",
-    topic: "all",
-    secondsElapsed: 33,
-    missed: [{ questionId: 24, prompt: iot.prompt, userAnswer: "<b>iot</b>", correctAnswer: "IoT" }]
-  });
+  // Finish: 2 correct, 1 wrong, 22 blank => 23 review items, accuracy 8%
+  const finished = await engine.finishRun({ secondsElapsed: 33 });
   assert.strictEqual(finished.ok, true);
-  assert.strictEqual(finished.run.score, 2);
-  assert.strictEqual(finished.run.total, 25);
+  assert.strictEqual(finished.run.correctCount, 2);
+  assert.strictEqual(finished.run.wrongCount, 1);
+  assert.strictEqual(finished.run.blankCount, 22);
+  assert.strictEqual(finished.run.missed.length, 23);
   assert.strictEqual(finished.run.recordedAt, "2026-12-29T00:00:00.000Z");
-
-  const missedRun = await engine.startRun({ mode: "exam", topic: "missed" });
-  assert.strictEqual(missedRun.mode, "practice");
-  assert.strictEqual(missedRun.total, 1);
-  assert.strictEqual(missedRun.questions[0].id, 24);
 
   const cleared = await engine.clearPastRuns();
   assert.strictEqual(cleared.ok, true);

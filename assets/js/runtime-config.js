@@ -11,14 +11,17 @@ window.QUIZITE_RUNTIME = Object.freeze({
     start: "api/start.php",
     grade: "api/grade.php",
     preferences: "api/preferences.php",
-    finish: "api/finish.php"
+    finish: "api/finish.php",
+    banks: "api/banks.php",
+    questions: "api/questions.php"
   }),
   staticDataUrl: "data/questions.json",
   staticEngineScript: "assets/js/static-engine.js",
   capabilities: Object.freeze({
     serverAuthoritative: true,
     keysHiddenFromClient: true,
-    storageLabel: "server JSON store (with optional MySQL backup)",
+    authoringSupported: true,
+    storageLabel: "SQLite v1 local store (outside public web files)",
     notice: ""
   })
 });

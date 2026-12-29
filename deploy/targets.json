@@ -13,7 +13,7 @@
     "php-host": {
       "label": "PHP Host (XAMPP / Railway / Render / Fly.io / Shared PHP)",
       "role": "authoritative",
-      "description": "Single authoritative PHP backend with server-side grading, hidden exam keys, and external private writable data storage.",
+      "description": "Single authoritative PHP backend with SQLite v1 versioning, authoring, server-side grading, hidden exam keys, and external private writable storage.",
       "outputDir": "dist/php-host",
       "generatedRuntimeConfig": "assets/js/runtime-config.js",
       "privacyWaivers": [],
@@ -24,14 +24,17 @@
           "start": "api/start.php",
           "grade": "api/grade.php",
           "preferences": "api/preferences.php",
-          "finish": "api/finish.php"
+          "finish": "api/finish.php",
+          "banks": "api/banks.php",
+          "questions": "api/questions.php"
         },
         "staticDataUrl": "data/questions.json",
         "staticEngineScript": "assets/js/static-engine.js",
         "capabilities": {
           "serverAuthoritative": true,
           "keysHiddenFromClient": true,
-          "storageLabel": "server JSON store (with optional MySQL backup)",
+          "authoringSupported": true,
+          "storageLabel": "SQLite v1 local store (outside public web files)",
           "notice": ""
         }
       },
@@ -47,12 +50,16 @@
         { "from": "api/grade.php", "to": "api/grade.php" },
         { "from": "api/preferences.php", "to": "api/preferences.php" },
         { "from": "api/finish.php", "to": "api/finish.php" },
+        { "from": "api/banks.php", "to": "api/banks.php" },
+        { "from": "api/questions.php", "to": "api/questions.php" },
         { "from": "api/includes/bootstrap.php", "to": "api/includes/bootstrap.php" },
         { "from": "api/includes/helper.php", "to": "api/includes/helper.php" },
         { "from": "api/includes/storage.php", "to": "api/includes/storage.php" },
         { "from": "api/includes/schema_v1.php", "to": "api/includes/schema_v1.php" },
         { "from": "api/includes/db.php", "to": "api/includes/db.php" },
         { "from": "api/includes/starter_loader.php", "to": "api/includes/starter_loader.php" },
+        { "from": "api/includes/content_repository.php", "to": "api/includes/content_repository.php" },
+        { "from": "api/includes/attempt_repository.php", "to": "api/includes/attempt_repository.php" },
         { "from": "api/data/questions.json", "to": "api/data/questions.json" },
         { "from": "api/data/preferences.json", "to": "api/data/preferences.json" },
         { "from": "api/data/runs.json", "to": "api/data/runs.json" },
@@ -77,7 +84,7 @@
     "cf-static": {
       "label": "Cloudflare Pages Static Preview (HTML/JS only, no server)",
       "role": "preview",
-      "description": "Zero-backend static bundle for Cloudflare Pages. Runs fully in the browser with localStorage persistence.",
+      "description": "Zero-backend static bundle for Cloudflare Pages / Workers Static Assets. Runs fully in the browser with localStorage persistence.",
       "outputDir": "dist/cf-static",
       "generatedRuntimeConfig": "assets/js/runtime-config.js",
       "privacyWaivers": [
@@ -92,15 +99,18 @@
           "start": "",
           "grade": "",
           "preferences": "",
-          "finish": ""
+          "finish": "",
+          "banks": "",
+          "questions": ""
         },
         "staticDataUrl": "data/questions.json",
         "staticEngineScript": "assets/js/static-engine.js",
         "capabilities": {
           "serverAuthoritative": false,
           "keysHiddenFromClient": false,
+          "authoringSupported": false,
           "storageLabel": "browser localStorage (this device only)",
-          "notice": "Static Preview Mode: Runs entirely in your browser and stores history in localStorage. Answer keys are loaded client-side; use PHP Host for server-side grading and hidden exam keys."
+          "notice": "Static Preview Mode: Runs entirely in your browser and stores history in localStorage. Answer keys are loaded client-side and authoring is read-only; use PHP Host for full authoring, hidden exam keys, and SQLite persistence."
         }
       },
       "copyMap": [

@@ -1,8 +1,8 @@
 /**
- * Quizite browser-only static engine (packaged for cf-static / Cloudflare Pages only).
- * Implements the exact 7-method QuiziteClient contract against a static JSON bank
- * and browser localStorage. Note: static mode exposes the bundled question bank to
- * the browser and relies on the client clock (S24/Q03/R12 waiver for preview/personal use).
+ * Quizite browser-only static engine (packaged for cf-static / Cloudflare Pages preview only).
+ * Implements the unified QuiziteClient contract over the static SP 301 JSON bank and localStorage,
+ * including M2 shuffled choice identities, eligibility checks, Quick Review, locked Practice
+ * feedback, and exact S13 scoring. Authoring mutations require the authoritative PHP Host.
  */
 (function initQuiziteStaticEngine(globalScope) {
   "use strict";
@@ -29,10 +29,29 @@
     return caseSensitive ? cleaned : cleaned.toLowerCase();
   }
 
-  function normalizeQuestionRecord(row) {
+  function evaluateIdentificationAnswer(submitted, primaryKey, aliases, caseSensitive) {
+    const normUser = normalizeIdentificationAnswer(submitted, caseSensitive);
+    if (!normUser) return false;
+    const candidates = [primaryKey].concat(Array.isArray(aliases) ? aliases : []);
+    return candidates.some((expected) => {
+      const normExp = normalizeIdentificationAnswer(expected, caseSensitive);
+      return normExp !== "" && normUser === normExp;
+    });
+  }
+
+  function normalizeQuestionRecord(row, idx = 0) {
     const type = (row.type || row.q_type || "mcq") === "identification" ? "identification" : "mcq";
+    const id = Number.parseInt(String(row.id ?? idx + 1), 10) || idx + 1;
+    const questionUid = `sp301-q${String(id).padStart(2, "0")}`;
+    const revisionId = `${questionUid}-r1`;
+
     const question = {
-      id: Number.parseInt(String(row.id ?? 0), 10) || 0,
+      id,
+      questionUid,
+      bankId: "sp301",
+      revisionId,
+      revisionNumber: 1,
+      status: "published",
       topic: String(row.topic ?? "Professional Ethics"),
       type,
       prompt: String(row.prompt ?? ""),
@@ -41,38 +60,25 @@
 
     if (type === "mcq") {
       const options = Array.isArray(row.options) ? row.options.map((opt) => String(opt)) : [];
+      const ansIdx =
+        typeof row.answerIndex !== "undefined"
+          ? Number.parseInt(String(row.answerIndex), 10) || 0
+          : Math.max(0, options.indexOf(String(row.correct_answer ?? "")));
       question.options = options;
-      if (typeof row.answerIndex !== "undefined") {
-        question.answerIndex = Number.parseInt(String(row.answerIndex), 10) || 0;
-      } else if (typeof row.correct_answer !== "undefined") {
-        const idx = options.indexOf(String(row.correct_answer));
-        question.answerIndex = idx >= 0 ? idx : 0;
-      } else {
-        question.answerIndex = 0;
-      }
+      question.answerIndex = ansIdx;
+      question.choices = options.map((text, ord) => ({
+        id: `${revisionId}-c${ord}`,
+        ordinal: ord,
+        text,
+        isCorrect: ord === ansIdx
+      }));
     } else {
       question.answer = String(row.answer ?? row.correct_answer ?? "");
+      question.aliases = Array.isArray(row.aliases) ? row.aliases.map((a) => String(a)) : [];
       question.caseSensitive = Boolean(row.caseSensitive || row.case_sensitive);
     }
 
     return question;
-  }
-
-  function sanitizeQuestionForClient(question) {
-    const publicQuestion = {
-      id: question.id,
-      topic: question.topic,
-      type: question.type,
-      prompt: question.prompt
-    };
-
-    if (question.type === "mcq") {
-      publicQuestion.options = question.options.slice();
-    } else {
-      publicQuestion.caseSensitive = Boolean(question.caseSensitive);
-    }
-
-    return publicQuestion;
   }
 
   function shuffleArray(items, rng) {
@@ -90,15 +96,9 @@
   function createMemoryStorage() {
     const map = new Map();
     return {
-      getItem(key) {
-        return map.has(key) ? map.get(key) : null;
-      },
-      setItem(key, value) {
-        map.set(key, String(value));
-      },
-      removeItem(key) {
-        map.delete(key);
-      }
+      getItem: (key) => (map.has(key) ? map.get(key) : null),
+      setItem: (key, value) => map.set(key, String(value)),
+      removeItem: (key) => map.delete(key)
     };
   }
 
@@ -112,7 +112,7 @@
         return globalScope.localStorage;
       }
     } catch {
-      // Fall back to in-memory storage if browser blocks localStorage
+      // Fallback to in-memory storage if blocked
     }
     return createMemoryStorage();
   }
@@ -130,8 +130,7 @@
       try {
         const raw = storage.getItem(key);
         if (!raw) return fallback;
-        const parsed = JSON.parse(raw);
-        return parsed ?? fallback;
+        return JSON.parse(raw) ?? fallback;
       } catch {
         return fallback;
       }
@@ -169,7 +168,6 @@
       if (Array.isArray(cachedBank) && cachedBank.length > 0) {
         return cachedBank;
       }
-
       let rawRows;
       if (typeof hooks.loadBank === "function") {
         rawRows = await hooks.loadBank();
@@ -183,21 +181,50 @@
         }
         rawRows = await response.json();
       }
-
       if (!Array.isArray(rawRows) || rawRows.length === 0) {
         throw new Error("Static question bank is empty or invalid.");
       }
-
-      cachedBank = rawRows.map(normalizeQuestionRecord);
+      cachedBank = rawRows.map((row, idx) => normalizeQuestionRecord(row, idx));
       return cachedBank;
+    }
+
+    function filterBank(bank, filters = {}) {
+      const topic = typeof filters.topic === "string" && filters.topic !== "" ? filters.topic : "all";
+      const type = typeof filters.type === "string" && filters.type !== "" ? filters.type : "all";
+      let list = bank.slice();
+
+      if (topic === "missed") {
+        const runs = readRunsAscending();
+        const missedIds = new Set();
+        const missedPrompts = new Set();
+        runs.forEach((runItem) => {
+          (Array.isArray(runItem.missed) ? runItem.missed : []).forEach((m) => {
+            if (m && m.questionId) missedIds.add(Number.parseInt(String(m.questionId), 10));
+            if (m && m.prompt) missedPrompts.add(String(m.prompt).trim());
+          });
+        });
+        list = list.filter((q) => missedIds.has(q.id) || missedPrompts.has(String(q.prompt).trim()));
+      } else if (topic !== "all") {
+        list = list.filter((q) => q.topic === topic);
+      }
+
+      if (type === "mcq" || type === "identification") {
+        list = list.filter((q) => q.type === type);
+      }
+
+      return list;
+    }
+
+    function authoringNotSupported() {
+      return {
+        ok: false,
+        error: "Creating or editing banks and questions requires PHP Host (SQLite v1 backend). Static Preview is read-only for SP 301."
+      };
     }
 
     return {
       async getPreferences() {
-        return {
-          ok: true,
-          preferences: readPreferences()
-        };
+        return { ok: true, preferences: readPreferences() };
       },
 
       async savePreferences(patch = {}) {
@@ -208,191 +235,380 @@
         if (Object.prototype.hasOwnProperty.call(patch, "examSecondsPerQuestion")) {
           next.examSecondsPerQuestion = normalizeExamSeconds(patch.examSecondsPerQuestion);
         }
-
         if (!writeJson(STORAGE_KEYS.preferences, next)) {
           throw new Error("Failed to save preferences to browser storage.");
         }
+        return { ok: true, preferences: next };
+      },
 
+      async listBanks() {
+        const bank = await loadQuestionBank();
+        const topics = Array.from(new Set(bank.map((q) => q.topic))).sort();
+        const mcqCount = bank.filter((q) => q.type === "mcq").length;
+        const idCount = bank.filter((q) => q.type === "identification").length;
         return {
           ok: true,
-          preferences: next
+          subjects: [],
+          banks: [
+            {
+              id: "sp301",
+              slug: "sp301",
+              title: "SP 301: Social & Professional Issues",
+              subject: null,
+              description: "Static preview copy of the canonical 25-item SP 301 bank.",
+              isArchived: false,
+              publishedCount: bank.length,
+              draftCount: 0,
+              archivedCount: 0,
+              mcqCount,
+              identificationCount: idCount,
+              topics
+            }
+          ]
         };
       },
 
-      async startRun(payload = {}) {
-        let mode = payload.mode === "exam" ? "exam" : "practice";
-        const topic = typeof payload.topic === "string" && payload.topic !== "" ? payload.topic : "all";
-        let bank = await loadQuestionBank();
+      async createBank() {
+        return authoringNotSupported();
+      },
 
-        if (topic === "missed") {
-          mode = "practice";
-          const runs = readRunsAscending();
-          const missedIds = new Set();
-          const missedPrompts = new Set();
+      async listQuestions(params = {}) {
+        const bank = await loadQuestionBank();
+        const filtered = filterBank(bank, { type: params.type || "all" });
+        return { ok: true, bankId: "sp301", questions: filtered };
+      },
 
-          runs.forEach((runItem) => {
-            if (Array.isArray(runItem.missed)) {
-              runItem.missed.forEach((m) => {
-                if (m && m.questionId) {
-                  missedIds.add(Number.parseInt(String(m.questionId), 10));
-                }
-                if (m && m.prompt) {
-                  missedPrompts.add(String(m.prompt).trim());
-                }
-              });
-            }
-          });
+      async saveQuestionDraft() {
+        return authoringNotSupported();
+      },
 
-          bank = bank.filter(
-            (q) => missedIds.has(q.id) || missedPrompts.has(String(q.prompt).trim())
-          );
+      async publishQuestion() {
+        return authoringNotSupported();
+      },
 
-          if (bank.length === 0) {
-            throw new Error(
-              "No previously missed questions found yet. Complete a run with missed items first."
-            );
+      async archiveQuestion() {
+        throw new Error(authoringNotSupported().error);
+      },
+
+      async previewQuestion(input = {}) {
+        return {
+          ok: true,
+          preview: {
+            topic: String(input.topic || "General"),
+            type: input.type === "identification" ? "identification" : "mcq",
+            prompt: String(input.prompt || "(Untitled draft prompt)"),
+            options: Array.isArray(input.options) ? input.options.filter((o) => String(o).trim() !== "") : [],
+            caseSensitive: Boolean(input.caseSensitive),
+            rationale: String(input.rationale || "")
           }
-        } else if (topic !== "all") {
-          bank = bank.filter((q) => q.topic === topic);
+        };
+      },
+
+      async checkEligibility(filters = {}) {
+        const bank = await loadQuestionBank();
+        return { ok: true, eligibleCount: filterBank(bank, filters).length };
+      },
+
+      async getActiveAttempt() {
+        return { ok: true, activeAttempt: null };
+      },
+
+      async startRun(payload = {}) {
+        const quickReview = Boolean(payload.quickReview);
+        let mode = quickReview ? "practice" : payload.mode === "exam" ? "exam" : "practice";
+        const topic = typeof payload.topic === "string" && payload.topic !== "" ? payload.topic : "all";
+        const type = typeof payload.type === "string" && payload.type !== "" ? payload.type : "all";
+        if (topic === "missed") mode = "practice";
+
+        const all = await loadQuestionBank();
+        const eligible = filterBank(all, { topic, type });
+        const eligibleCount = eligible.length;
+
+        let requestedCount = null;
+        if (quickReview) {
+          requestedCount = Math.min(5, Math.max(1, eligibleCount));
+        } else if (payload.count && payload.count !== "all" && Number.isFinite(Number(payload.count))) {
+          const n = Number.parseInt(String(payload.count), 10);
+          if (n > 0) requestedCount = n;
         }
 
-        if (bank.length === 0) {
-          throw new Error("No questions found for the selected topic.");
+        if (eligibleCount === 0) {
+          return {
+            ok: false,
+            code: "ZERO_MATCHES",
+            eligibleCount: 0,
+            requestedCount,
+            error:
+              topic === "missed"
+                ? "No previously missed questions found yet. Complete a run with missed items first."
+                : "No published questions match your current filters. Reset filters to see available items."
+          };
         }
 
-        const shuffled = shuffleArray(bank, rng);
-        const answerKey = new Map();
-        const clientQuestions = shuffled.map((q) => {
-          answerKey.set(q.id, q);
-          return sanitizeQuestionForClient(q);
+        if (requestedCount !== null && requestedCount > eligibleCount && !payload.confirmInsufficient) {
+          return {
+            ok: false,
+            code: "INSUFFICIENT_ITEMS",
+            eligibleCount,
+            requestedCount,
+            error: `You requested ${requestedCount} items, but only ${eligibleCount} eligible item(s) match. Choose 'Use ${eligibleCount}' or change filters.`
+          };
+        }
+
+        let selected = shuffleArray(eligible, rng);
+        if (requestedCount !== null) {
+          selected = selected.slice(0, Math.min(requestedCount, eligibleCount));
+        }
+
+        const attemptId = `static-${Date.now()}-${Math.floor(rng() * 1e6)}`;
+        const itemsByItemId = new Map();
+        const itemsByLegacyId = new Map();
+        const clientQuestions = selected.map((q, ordinal) => {
+          const attemptItemId = `${attemptId}-i${ordinal}`;
+          let displayChoices = [];
+          if (q.type === "mcq") {
+            displayChoices = shuffleArray(q.choices, rng);
+          }
+
+          const internal = {
+            attemptItemId,
+            ordinal,
+            question: q,
+            displayChoices,
+            response: null
+          };
+          itemsByItemId.set(attemptItemId, internal);
+          itemsByLegacyId.set(q.id, internal);
+
+          const pub = {
+            id: q.id,
+            attemptItemId,
+            ordinal,
+            questionUid: q.questionUid,
+            revisionId: q.revisionId,
+            revisionNumber: q.revisionNumber,
+            topic: q.topic,
+            type: q.type,
+            prompt: q.prompt,
+            isAnswered: false,
+            isLocked: false
+          };
+          if (q.type === "mcq") {
+            pub.choices = displayChoices.map((c) => ({ id: c.id, text: c.text }));
+            pub.options = displayChoices.map((c) => c.text);
+          } else {
+            pub.caseSensitive = Boolean(q.caseSensitive);
+          }
+          return pub;
         });
 
         activeRun = {
+          attemptId,
           mode,
+          bankId: "sp301",
           topic,
-          score: 0,
-          total: shuffled.length,
-          answeredIds: new Set(),
-          answerKey,
-          startedAt: Math.floor(nowFn().getTime() / 1000)
+          type,
+          quickReview,
+          status: "active",
+          items: selected.map((q, ordinal) => itemsByItemId.get(`${attemptId}-i${ordinal}`)),
+          itemsByItemId,
+          itemsByLegacyId,
+          result: null
         };
 
         return {
           ok: true,
+          attemptId,
+          status: "active",
           mode,
+          bankId: "sp301",
           topic,
+          type,
+          quickReview,
           score: 0,
-          total: shuffled.length,
+          total: selected.length,
+          answeredCount: 0,
+          blankCount: selected.length,
           preferences: readPreferences(),
           questions: clientQuestions
         };
       },
 
       async gradeAnswer(payload = {}) {
-        if (!activeRun || activeRun.answerKey.size === 0) {
-          throw new Error("No active run found. Start a game first.");
+        if (!activeRun || activeRun.status !== "active") {
+          throw new Error("No active run found. Start a session first.");
         }
 
-        const questionId = Number.parseInt(String(payload.questionId ?? 0), 10);
-        const question = activeRun.answerKey.get(questionId);
-        if (!question) {
+        let entry = null;
+        if (payload.attemptItemId && activeRun.itemsByItemId.has(payload.attemptItemId)) {
+          entry = activeRun.itemsByItemId.get(payload.attemptItemId);
+        } else if (typeof payload.questionId !== "undefined") {
+          entry = activeRun.itemsByLegacyId.get(Number.parseInt(String(payload.questionId), 10));
+        }
+        if (!entry) {
           throw new Error("Invalid question ID for current run.");
         }
 
-        const alreadyAnswered = activeRun.answeredIds.has(questionId);
+        const isPractice = activeRun.mode !== "exam";
+        if (entry.response && entry.response.isLocked) {
+          const err = new Error("This practice answer is already checked and locked.");
+          err.code = "RESPONSE_LOCKED";
+          throw err;
+        }
+
+        const q = entry.question;
         let isCorrect = false;
         let userAnswerLabel = "";
         let correctAnswerLabel = "";
+        let selectedChoiceId = null;
+        let correctChoiceId = null;
 
-        if (question.type === "mcq") {
-          const selectedIndex =
-            typeof payload.selectedIndex === "undefined"
-              ? -1
-              : Number.parseInt(String(payload.selectedIndex), 10);
-          const correctIndex = question.answerIndex;
-          const options = question.options || [];
+        if (q.type === "mcq") {
+          const correctChoice = entry.displayChoices.find((c) => c.isCorrect) || entry.displayChoices[0];
+          correctChoiceId = correctChoice ? correctChoice.id : null;
+          correctAnswerLabel = correctChoice ? correctChoice.text : "";
 
-          if (selectedIndex < 0 || selectedIndex >= options.length) {
+          let chosen = null;
+          if (payload.choiceId) {
+            chosen = entry.displayChoices.find((c) => c.id === payload.choiceId) || null;
+          } else if (typeof payload.selectedIndex !== "undefined") {
+            const idx = Number.parseInt(String(payload.selectedIndex), 10);
+            chosen = entry.displayChoices[idx] || null;
+          }
+          if (!chosen) {
             throw new Error("Please select a valid option.");
           }
 
-          isCorrect = selectedIndex === correctIndex;
-          userAnswerLabel = String(options[selectedIndex]);
-          correctAnswerLabel = String(options[correctIndex] ?? "");
+          selectedChoiceId = chosen.id;
+          userAnswerLabel = chosen.text;
+          isCorrect = Boolean(chosen.isCorrect);
         } else {
-          const rawAnswer = String(payload.answerText ?? "");
-          const trimmedAnswer = rawAnswer.trim();
-          if (trimmedAnswer === "") {
+          const trimmed = String(payload.answerText ?? "").trim();
+          if (!trimmed) {
             throw new Error("Please enter an identification answer.");
           }
-
-          const caseSensitive = Boolean(question.caseSensitive);
-          const expectedAnswer = String(question.answer ?? "");
-          const normalizedUser = normalizeIdentificationAnswer(trimmedAnswer, caseSensitive);
-          const normalizedExpected = normalizeIdentificationAnswer(expectedAnswer, caseSensitive);
-
-          isCorrect = normalizedUser === normalizedExpected;
-          userAnswerLabel = trimmedAnswer;
-          correctAnswerLabel = expectedAnswer;
+          correctAnswerLabel = q.answer;
+          userAnswerLabel = trimmed;
+          isCorrect = evaluateIdentificationAnswer(trimmed, q.answer, q.aliases, q.caseSensitive);
         }
 
-        if (!alreadyAnswered) {
-          activeRun.answeredIds.add(questionId);
-          if (isCorrect) {
-            activeRun.score += 1;
-          }
-        }
-
-        return {
-          ok: true,
-          questionId,
+        entry.response = {
+          choiceId: selectedChoiceId,
+          typedText: q.type === "identification" ? userAnswerLabel : null,
           isCorrect,
           userAnswer: userAnswerLabel,
           correctAnswer: correctAnswerLabel,
-          rationale: String(question.rationale ?? ""),
-          score: activeRun.score,
-          total: activeRun.total
+          isLocked: isPractice
+        };
+
+        let score = 0;
+        let answeredCount = 0;
+        activeRun.items.forEach((it) => {
+          if (it.response) {
+            answeredCount += 1;
+            if (it.response.isCorrect) score += 1;
+          }
+        });
+
+        return {
+          ok: true,
+          attemptId: activeRun.attemptId,
+          attemptItemId: entry.attemptItemId,
+          questionId: q.id,
+          questionUid: q.questionUid,
+          isCorrect,
+          isLocked: isPractice,
+          selectedChoiceId,
+          correctChoiceId,
+          userAnswer: userAnswerLabel,
+          correctAnswer: correctAnswerLabel,
+          rationale: q.rationale,
+          score,
+          total: activeRun.items.length,
+          answeredCount,
+          blankCount: Math.max(0, activeRun.items.length - answeredCount)
         };
       },
 
       async finishRun(payload = {}) {
-        const mode =
-          activeRun && activeRun.mode
-            ? activeRun.mode
-            : payload.mode === "exam"
-              ? "exam"
-              : "practice";
-        const topic =
-          activeRun && activeRun.topic
-            ? activeRun.topic
-            : typeof payload.topic === "string" && payload.topic !== ""
-              ? payload.topic
-              : "all";
-        const score =
-          activeRun && typeof activeRun.score === "number"
-            ? activeRun.score
-            : Math.max(0, Number.parseInt(String(payload.score ?? 0), 10) || 0);
-        const total =
-          activeRun && typeof activeRun.total === "number"
-            ? activeRun.total
-            : Math.max(0, Number.parseInt(String(payload.total ?? 0), 10) || 0);
-        const secondsElapsed = Math.max(
-          0,
-          Number.parseInt(String(payload.secondsElapsed ?? 0), 10) || 0
-        );
-        const missed = Array.isArray(payload.missed) ? payload.missed : [];
-        const accuracy = total > 0 ? Math.round((score / total) * 100) : 0;
+        if (activeRun && activeRun.result) {
+          return {
+            ok: true,
+            run: activeRun.result,
+            runs: readRunsAscending().slice().reverse()
+          };
+        }
 
+        let correctCount = 0;
+        let wrongCount = 0;
+        let blankCount = 0;
+        let missed = [];
+        let total = 0;
+
+        if (activeRun) {
+          total = activeRun.items.length;
+          activeRun.items.forEach((it) => {
+            const q = it.question;
+            const correctText =
+              q.type === "mcq"
+                ? (it.displayChoices.find((c) => c.isCorrect) || { text: "" }).text
+                : q.answer;
+            if (!it.response) {
+              blankCount += 1;
+              missed.push({
+                questionId: q.id,
+                questionUid: q.questionUid,
+                prompt: q.prompt,
+                status: "blank",
+                userAnswer: "(Blank)",
+                correctAnswer: correctText,
+                rationale: q.rationale
+              });
+            } else if (it.response.isCorrect) {
+              correctCount += 1;
+            } else {
+              wrongCount += 1;
+              missed.push({
+                questionId: q.id,
+                questionUid: q.questionUid,
+                prompt: q.prompt,
+                status: "wrong",
+                userAnswer: it.response.userAnswer,
+                correctAnswer: correctText,
+                rationale: q.rationale
+              });
+            }
+          });
+          activeRun.status = "closed";
+        } else {
+          total = Math.max(0, Number.parseInt(String(payload.total ?? 0), 10) || 0);
+          correctCount = Math.max(0, Number.parseInt(String(payload.score ?? 0), 10) || 0);
+          missed = Array.isArray(payload.missed) ? payload.missed : [];
+          wrongCount = missed.length;
+          blankCount = Math.max(0, total - correctCount - wrongCount);
+        }
+
+        const accuracy = total > 0 ? Math.round((correctCount / total) * 100) : 0;
         const record = {
-          mode,
-          topic,
-          score,
+          attemptId: activeRun ? activeRun.attemptId : null,
+          bankId: activeRun ? activeRun.bankId : "sp301",
+          mode: activeRun ? activeRun.mode : payload.mode === "exam" ? "exam" : "practice",
+          topic: activeRun ? activeRun.topic : String(payload.topic || "all"),
+          score: correctCount,
           total,
+          correctCount,
+          wrongCount,
+          blankCount,
           accuracy,
-          secondsElapsed,
+          cleanSweep: total > 0 && correctCount === total,
+          secondsElapsed: Math.max(0, Number.parseInt(String(payload.secondsElapsed ?? 0), 10) || 0),
           missed,
           recordedAt: nowFn().toISOString()
         };
+
+        if (activeRun) {
+          activeRun.result = record;
+        }
 
         const runs = readRunsAscending();
         runs.push(record);
@@ -408,20 +624,14 @@
       },
 
       async getPastRuns() {
-        return {
-          ok: true,
-          runs: readRunsAscending().slice().reverse()
-        };
+        return { ok: true, runs: readRunsAscending().slice().reverse() };
       },
 
       async clearPastRuns() {
         if (!writeJson(STORAGE_KEYS.runs, [])) {
           throw new Error("Unable to clear run history from browser storage.");
         }
-        return {
-          ok: true,
-          runs: []
-        };
+        return { ok: true, runs: [] };
       }
     };
   }
@@ -429,9 +639,9 @@
   const exported = Object.freeze({
     create,
     normalizeIdentificationAnswer,
+    evaluateIdentificationAnswer,
     normalizeExamSeconds,
-    normalizeQuestionRecord,
-    sanitizeQuestionForClient
+    normalizeQuestionRecord
   });
 
   globalScope.QuiziteStaticEngine = exported;

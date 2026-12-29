@@ -1,67 +1,72 @@
 <?php
+declare(strict_types=1);
+
 require_once __DIR__ . '/includes/bootstrap.php';
 
-function load_past_runs_with_fallback(): array
+function quizite_load_combined_runs(PDO $pdo): array
 {
-    return array_reverse(load_past_runs_records());
+    $v1Runs = quizite_list_all_results($pdo);
+    $legacyRuns = array_reverse(load_past_runs_records());
+    return array_merge($v1Runs, $legacyRuns);
 }
 
-if ($_SERVER['REQUEST_METHOD'] === 'GET') {
+$method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+$pdo = quizite_ensure_v1_ready();
+
+if ($method === 'GET') {
     send_json([
         'ok'   => true,
-        'runs' => load_past_runs_with_fallback(),
+        'runs' => quizite_load_combined_runs($pdo),
     ]);
 }
 
-if ($_SERVER['REQUEST_METHOD'] === 'DELETE') {
-    $cleared = clear_past_runs_with_fallback();
-    if (!$cleared) {
+if ($method === 'DELETE') {
+    $v1Cleared = quizite_clear_v1_results($pdo);
+    $legacyCleared = clear_past_runs_with_fallback();
+    if (!$v1Cleared && !$legacyCleared) {
         send_json(['ok' => false, 'error' => 'Unable to clear run history.'], 500);
     }
-
-    send_json([
-        'ok'   => true,
-        'runs' => [],
-    ]);
+    send_json(['ok' => true, 'runs' => []]);
 }
 
-if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+if ($method !== 'POST') {
     send_json(['ok' => false, 'error' => 'Method not allowed. Use GET, POST, or DELETE.'], 405);
 }
 
 $input = read_json_body();
 
 if (($input['action'] ?? '') === 'clear') {
-    $cleared = clear_past_runs_with_fallback();
-    if (!$cleared) {
+    $v1Cleared = quizite_clear_v1_results($pdo);
+    $legacyCleared = clear_past_runs_with_fallback();
+    if (!$v1Cleared && !$legacyCleared) {
         send_json(['ok' => false, 'error' => 'Unable to clear run history.'], 500);
     }
-
-    send_json([
-        'ok'   => true,
-        'runs' => [],
-    ]);
+    send_json(['ok' => true, 'runs' => []]);
 }
 
-$runSession = $_SESSION['sp301']['run'] ?? null;
-
-$mode = is_array($runSession) && !empty($runSession['mode'])
-    ? (string) $runSession['mode']
-    : (($input['mode'] ?? 'practice') === 'exam' ? 'exam' : 'practice');
-
-$topic = is_array($runSession) && !empty($runSession['topic'])
-    ? (string) $runSession['topic']
-    : (string) ($input['topic'] ?? 'all');
-
-$score = is_array($runSession) && isset($runSession['score'])
-    ? (int) $runSession['score']
-    : max(0, (int) ($input['score'] ?? 0));
-
-$total = is_array($runSession) && isset($runSession['total'])
-    ? (int) $runSession['total']
-    : max(0, (int) ($input['total'] ?? 0));
-
+$attemptId = trim((string) ($input['attemptId'] ?? ($_SESSION['sp301']['activeAttemptId'] ?? '')));
 $secondsElapsed = max(0, (int) ($input['secondsElapsed'] ?? 0));
+$closeReason = ($input['closeReason'] ?? '') === 'expired' ? 'expired' : 'manual';
+
+if ($attemptId !== '') {
+    $finished = quizite_finish_attempt($pdo, $attemptId, $secondsElapsed, $closeReason);
+    if (empty($finished['ok'])) {
+        $status = (int) ($finished['httpStatus'] ?? 400);
+        unset($finished['httpStatus']);
+        send_json($finished, $status);
+    }
+    if (($_SESSION['sp301']['activeAttemptId'] ?? null) === $attemptId) {
+        $_SESSION['sp301']['activeAttemptId'] = null;
+    }
+    $finished['runs'] = quizite_load_combined_runs($pdo);
+    send_json($finished);
+}
+
+// Legacy fallback path when no v1 attemptId exists
+$mode = (($input['mode'] ?? 'practice') === 'exam') ? 'exam' : 'practice';
+$topic = (string) ($input['topic'] ?? 'all');
+$score = max(0, (int) ($input['score'] ?? 0));
+$total = max(0, (int) ($input['total'] ?? 0));
 $missed = isset($input['missed']) && is_array($input['missed']) ? $input['missed'] : [];
 $accuracy = $total > 0 ? (int) round(($score / $total) * 100) : 0;
 
@@ -76,13 +81,12 @@ $record = [
     'recordedAt'     => gmdate('c'),
 ];
 
-$saved = record_run_with_fallback($record);
-if (!$saved) {
+if (!record_run_with_fallback($record)) {
     send_json(['ok' => false, 'error' => 'Unable to save completed run.'], 500);
 }
 
 send_json([
     'ok'   => true,
     'run'  => $record,
-    'runs' => load_past_runs_with_fallback(),
+    'runs' => quizite_load_combined_runs($pdo),
 ]);

@@ -1,7 +1,6 @@
 /**
  * Uniform Quizite API client adapter.
- * Keeps app.js decoupled from hosting transport so php-host, cf-static,
- * and any future Option D / REST backend share one UI and contract.
+ * Decouples app.js from hosting transport across php-host, cf-static, and future Option D backends.
  */
 (function initQuiziteClient(globalScope) {
   "use strict";
@@ -13,14 +12,17 @@
       start: "api/start.php",
       grade: "api/grade.php",
       preferences: "api/preferences.php",
-      finish: "api/finish.php"
+      finish: "api/finish.php",
+      banks: "api/banks.php",
+      questions: "api/questions.php"
     }),
     staticDataUrl: "data/questions.json",
     staticEngineScript: "assets/js/static-engine.js",
     capabilities: Object.freeze({
       serverAuthoritative: true,
       keysHiddenFromClient: true,
-      storageLabel: "server JSON store (with optional MySQL backup)",
+      authoringSupported: true,
+      storageLabel: "SQLite v1 local store (outside public web files)",
       notice: ""
     })
   });
@@ -85,83 +87,106 @@
     return staticEnginePromise;
   }
 
-  async function requestJson(url, options) {
+  function buildQuery(params) {
+    const search = new URLSearchParams();
+    Object.entries(params || {}).forEach(([k, v]) => {
+      if (typeof v !== "undefined" && v !== null && String(v) !== "") {
+        search.set(k, String(v));
+      }
+    });
+    const qs = search.toString();
+    return qs ? `?${qs}` : "";
+  }
+
+  async function requestJson(url, options, allowStructuredFailure = false) {
     const response = await fetch(url, options);
     const data = await response.json().catch(() => null);
+    if (allowStructuredFailure && data && typeof data === "object") {
+      return data;
+    }
     if (!response.ok || !data || data.ok === false) {
       const message =
         data && typeof data.error === "string" && data.error.trim() !== ""
           ? data.error
           : `Request failed (${response.status})`;
-      throw new Error(message);
+      const err = new Error(message);
+      if (data && typeof data === "object") {
+        err.data = data;
+        err.code = data.code || null;
+        err.fieldErrors = data.fieldErrors || null;
+      }
+      throw err;
     }
     return data;
   }
 
+  function postOptions(payload) {
+    return {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json"
+      },
+      body: JSON.stringify(payload || {})
+    };
+  }
+
   function createHttpTransport(runtime) {
-    const endpoints = runtime.endpoints;
+    const ep = runtime.endpoints;
     return {
       getPreferences() {
-        return requestJson(endpoints.preferences, {
-          method: "GET",
-          headers: { Accept: "application/json" }
-        });
+        return requestJson(ep.preferences, { method: "GET", headers: { Accept: "application/json" } });
       },
       savePreferences(patch) {
-        return requestJson(endpoints.preferences, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json"
-          },
-          body: JSON.stringify(patch || {})
-        });
+        return requestJson(ep.preferences, postOptions(patch));
+      },
+      listBanks(filters) {
+        return requestJson(ep.banks + buildQuery(filters), { method: "GET", headers: { Accept: "application/json" } });
+      },
+      createBank(payload) {
+        return requestJson(ep.banks, postOptions(payload), true);
+      },
+      listQuestions(params) {
+        return requestJson(ep.questions + buildQuery(params), { method: "GET", headers: { Accept: "application/json" } });
+      },
+      saveQuestionDraft(payload) {
+        return requestJson(ep.questions, postOptions(Object.assign({}, payload, { action: "save_draft" })), true);
+      },
+      publishQuestion(payload) {
+        return requestJson(ep.questions, postOptions(Object.assign({}, payload, { action: "publish" })), true);
+      },
+      archiveQuestion(payload) {
+        return requestJson(ep.questions, postOptions(payload));
+      },
+      previewQuestion(payload) {
+        return requestJson(ep.questions, postOptions(Object.assign({}, payload, { action: "preview" })));
+      },
+      checkEligibility(filters) {
+        return requestJson(
+          ep.start + buildQuery(Object.assign({}, filters, { preview: 1 })),
+          { method: "GET", headers: { Accept: "application/json" } }
+        );
+      },
+      getActiveAttempt(attemptId) {
+        return requestJson(
+          ep.start + buildQuery(attemptId ? { attemptId } : {}),
+          { method: "GET", headers: { Accept: "application/json" } }
+        );
       },
       startRun(payload) {
-        return requestJson(endpoints.start, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json"
-          },
-          body: JSON.stringify(payload || {})
-        });
+        return requestJson(ep.start, postOptions(payload), true);
       },
       gradeAnswer(payload) {
-        return requestJson(endpoints.grade, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json"
-          },
-          body: JSON.stringify(payload || {})
-        });
+        return requestJson(ep.grade, postOptions(payload));
       },
       finishRun(payload) {
-        return requestJson(endpoints.finish, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json"
-          },
-          body: JSON.stringify(payload || {})
-        });
+        return requestJson(ep.finish, postOptions(payload));
       },
       getPastRuns() {
-        return requestJson(endpoints.finish, {
-          method: "GET",
-          headers: { Accept: "application/json" }
-        });
+        return requestJson(ep.finish, { method: "GET", headers: { Accept: "application/json" } });
       },
       clearPastRuns() {
-        return requestJson(endpoints.finish, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json"
-          },
-          body: JSON.stringify({ action: "clear" })
-        });
+        return requestJson(ep.finish, postOptions({ action: "clear" }));
       }
     };
   }
@@ -187,6 +212,33 @@
       },
       savePreferences(patch) {
         return invoke("savePreferences", patch);
+      },
+      listBanks(filters) {
+        return invoke("listBanks", filters);
+      },
+      createBank(payload) {
+        return invoke("createBank", payload);
+      },
+      listQuestions(params) {
+        return invoke("listQuestions", params);
+      },
+      saveQuestionDraft(payload) {
+        return invoke("saveQuestionDraft", payload);
+      },
+      publishQuestion(payload) {
+        return invoke("publishQuestion", payload);
+      },
+      archiveQuestion(payload) {
+        return invoke("archiveQuestion", payload);
+      },
+      previewQuestion(payload) {
+        return invoke("previewQuestion", payload);
+      },
+      checkEligibility(filters) {
+        return invoke("checkEligibility", filters);
+      },
+      getActiveAttempt(attemptId) {
+        return invoke("getActiveAttempt", attemptId);
       },
       startRun(payload) {
         return invoke("startRun", payload);
