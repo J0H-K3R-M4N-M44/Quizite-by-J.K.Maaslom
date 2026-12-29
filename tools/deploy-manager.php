@@ -628,7 +628,72 @@ final class QuiziteDeployManager
             }
             echo "[OK]   POST/GET/clear /api/finish.php verified against isolated temp store.\n";
 
-            // 7. Confirm repo seed files untouched
+            // 7. Verify B06 idempotent starter bank loading, provenance reconciliation, and SQLite backup
+            if (in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+                $b06Check = <<<'PHP'
+$outDir = $argv[1];
+$tempDir = $argv[2];
+putenv("QUIZITE_DATA_DIR={$tempDir}");
+putenv("QUIZITE_DB_DRIVER=sqlite");
+putenv("QUIZITE_DB_ENABLED=0");
+require_once "{$outDir}/api/includes/storage.php";
+require_once "{$outDir}/api/includes/helper.php";
+require_once "{$outDir}/api/includes/schema_v1.php";
+require_once "{$outDir}/api/includes/db.php";
+require_once "{$outDir}/api/includes/starter_loader.php";
+
+$r1 = quizite_initialize_starter_store();
+$r2 = quizite_initialize_starter_store();
+
+if ($r1["inserted"] !== 25 || $r1["skippedExisting"] !== 0 || $r1["totalActive"] !== 25 || $r1["mcqCount"] !== 20 || $r1["identificationCount"] !== 5) {
+    fwrite(STDERR, "First load mismatch: " . json_encode($r1) . "\n");
+    exit(1);
+}
+if ($r2["inserted"] !== 0 || $r2["skippedExisting"] !== 25 || $r2["totalActive"] !== 25 || $r2["openConflicts"] !== 3) {
+    fwrite(STDERR, "Second idempotent load mismatch: " . json_encode($r2) . "\n");
+    exit(1);
+}
+
+$mapped = [];
+foreach ($r1["reconciledSeedMatches"] as $m) {
+    $mapped[$m["fallbackId"]] = $m["matchedTrackedId"];
+}
+if ($mapped !== [1 => 3, 2 => 21, 3 => 22]) {
+    fwrite(STDERR, "Fallback reconciliation mismatch: " . json_encode($mapped) . "\n");
+    exit(1);
+}
+
+$pdo = quizite_open_store_pdo(false);
+$pub = quizite_fetch_published_questions($pdo, "sp301");
+if (count($pub) !== 25 || empty($pub[0]["questionUid"]) || empty($pub[0]["revisionId"]) || count($pub[0]["choices"] ?? []) !== 4) {
+    fwrite(STDERR, "Published v1 fetch mismatch\n");
+    exit(1);
+}
+
+$bak = quizite_create_sqlite_backup($pdo, "{$tempDir}/verified_backup.sqlite");
+if (empty($bak["ok"]) || $bak["integrity"] !== "ok") {
+    fwrite(STDERR, "SQLite backup verification failed\n");
+    exit(1);
+}
+echo "B06_SQLITE_OK";
+PHP;
+                $b06Res = $this->runProcess([PHP_BINARY, '-r', $b06Check, $outDir, $tempDataDir]);
+                if ($b06Res['exitCode'] !== 0 || !str_contains($b06Res['output'], 'B06_SQLITE_OK')) {
+                    echo "[FAIL] B06 versioned starter loader check failed:\n{$b06Res['output']}\n";
+                    return false;
+                }
+                echo "[OK]   B06 versioned SQLite loader verified (25 items twice, 0 duplicates, fallback 1->3/2->21/3->22 reconciled, backup ok).\n";
+
+                // Verify live API endpoint seamlessly reads from the initialized v1 SQLite store
+                $startV1 = $this->httpJson('POST', "{$baseUrl}/api/start.php", ['mode' => 'practice', 'topic' => 'all'], $cookie);
+                if ($startV1['status'] !== 200 || empty($startV1['json']['ok']) || count($startV1['json']['questions'] ?? []) !== 25) {
+                    echo "[FAIL] POST /api/start.php failed against initialized v1 SQLite store.\n";
+                    return false;
+                }
+                echo "[OK]   POST /api/start.php served 25 sanitized items from initialized v1 SQLite store.\n";
+            }
+
+            // 8. Confirm repo seed files untouched
             foreach ($seedPaths as $rel) {
                 if (hash_file('sha256', $this->rootPath($rel)) !== $preSeedHashes[$rel]) {
                     echo "[FAIL] Tracked seed file was modified during verification: {$rel}\n";

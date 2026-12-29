@@ -53,6 +53,9 @@ if (session_status() === PHP_SESSION_NONE) {
 
 require_once __DIR__ . '/storage.php';
 require_once __DIR__ . '/helper.php';
+require_once __DIR__ . '/schema_v1.php';
+require_once __DIR__ . '/db.php';
+require_once __DIR__ . '/starter_loader.php';
 
 if (!isset($_SESSION['sp301'])) {
     $defaultPrefs = [

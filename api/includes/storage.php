@@ -259,17 +259,31 @@ function backup_questions_to_mysql(array $questions): bool
 }
 
 /**
- * Load questions read-only without silently mutating runtime files or MySQL during reads:
- * runtime JSON -> MySQL backup -> bundled api/data/questions.json seed -> in-memory starter seed.
+ * Load questions read-only without silently mutating runtime files or databases during reads:
+ * existing v1 store (SQLite/MySQL) -> runtime JSON -> legacy MySQL -> bundled api/data/questions.json -> starter seed.
  */
 function load_questions_with_fallback(array $seedQuestions): array
 {
+    if (function_exists('quizite_open_store_pdo') && function_exists('quizite_fetch_published_questions')) {
+        try {
+            $v1Pdo = quizite_open_store_pdo(false);
+            if ($v1Pdo instanceof PDO) {
+                $v1Rows = quizite_fetch_published_questions($v1Pdo, 'sp301');
+                if (!empty($v1Rows)) {
+                    return $v1Rows;
+                }
+            }
+        } catch (Throwable $e) {
+            // Fall through cleanly to JSON/legacy stores
+        }
+    }
+
     $jsonRows = read_json_store('questions.json');
     if (is_array($jsonRows) && !empty($jsonRows)) {
         return array_map('normalize_question_record', $jsonRows);
     }
 
-    // Runtime JSON absent or invalid: check MySQL backup if enabled and reachable.
+    // Runtime JSON absent or invalid: check legacy MySQL backup if enabled and reachable.
     $pdo = get_pdo_connection();
     if ($pdo) {
         try {
@@ -291,6 +305,31 @@ function load_questions_with_fallback(array $seedQuestions): array
 
     // Last resort: in-memory starter questions (no disk/DB side effects on read).
     return array_map('normalize_question_record', $seedQuestions);
+}
+
+/**
+ * Explicitly initialize the versioned v1 store and idempotently load the canonical SP 301 bank.
+ *
+ * @return array<string, mixed>
+ */
+function quizite_initialize_starter_store(): array
+{
+    if (!function_exists('quizite_open_store_pdo') || !function_exists('quizite_load_starter_bank')) {
+        throw new RuntimeException('Versioned storage modules are not loaded.');
+    }
+
+    $pdo = quizite_open_store_pdo(true);
+    if (!$pdo) {
+        throw new RuntimeException('Could not open configured versioned PDO store.');
+    }
+
+    $tracked = read_seed_json_store('questions.json');
+    if (!is_array($tracked) || empty($tracked)) {
+        throw new RuntimeException('Canonical api/data/questions.json seed is missing or invalid.');
+    }
+
+    $fallback = function_exists('get_starter_question_seed') ? get_starter_question_seed() : [];
+    return quizite_load_starter_bank($pdo, $tracked, $fallback, 'sp301');
 }
 
 /**
