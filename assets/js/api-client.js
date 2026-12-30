@@ -14,7 +14,8 @@
       preferences: "api/preferences.php",
       finish: "api/finish.php",
       banks: "api/banks.php",
-      questions: "api/questions.php"
+      questions: "api/questions.php",
+      backup: "api/backup.php"
     }),
     staticDataUrl: "data/questions.json",
     staticEngineScript: "assets/js/static-engine.js",
@@ -22,6 +23,7 @@
       serverAuthoritative: true,
       keysHiddenFromClient: true,
       authoringSupported: true,
+      backupSupported: true,
       storageLabel: "SQLite v1 local store (outside public web files)",
       notice: ""
     })
@@ -222,6 +224,50 @@
           content
         };
       },
+      previewDeleteHistory(payload) {
+        return requestJson(ep.finish, postOptions(Object.assign({}, payload, { action: "delete_preview" })));
+      },
+      deleteHistory(payload) {
+        return requestJson(ep.finish, postOptions(Object.assign({}, payload, { action: "delete_selected" })));
+      },
+      getDataStatus() {
+        return requestJson(ep.backup + buildQuery({ action: "status" }), {
+          method: "GET",
+          headers: { Accept: "application/json" }
+        });
+      },
+      async exportWorkspaceBackup() {
+        const url = ep.backup + buildQuery({ action: "export" });
+        const response = await fetch(url, {
+          method: "GET",
+          headers: { Accept: "application/json" }
+        });
+        if (!response.ok) {
+          throw new Error(`Workspace backup download failed (${response.status})`);
+        }
+        const content = await response.text();
+        const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
+        return {
+          ok: true,
+          mimeType: "application/json;charset=utf-8",
+          filename: `quizite-workspace-backup-v1-${stamp}.json`,
+          content
+        };
+      },
+      previewBackupRestore(payload) {
+        return requestJson(
+          ep.backup,
+          postOptions(Object.assign({}, payload, { action: "preview" })),
+          true
+        );
+      },
+      restoreWorkspaceBackup(payload) {
+        return requestJson(
+          ep.backup,
+          postOptions(Object.assign({}, payload, { action: "restore" })),
+          true
+        );
+      },
       clearPastRuns() {
         return requestJson(ep.finish, postOptions({ action: "clear" }));
       }
@@ -303,6 +349,24 @@
       },
       exportSummary(opts) {
         return invoke("exportSummary", opts);
+      },
+      previewDeleteHistory(payload) {
+        return invoke("previewDeleteHistory", payload);
+      },
+      deleteHistory(payload) {
+        return invoke("deleteHistory", payload);
+      },
+      getDataStatus() {
+        return invoke("getDataStatus");
+      },
+      exportWorkspaceBackup() {
+        return invoke("exportWorkspaceBackup");
+      },
+      previewBackupRestore(payload) {
+        return invoke("previewBackupRestore", payload);
+      },
+      restoreWorkspaceBackup(payload) {
+        return invoke("restoreWorkspaceBackup", payload);
       },
       clearPastRuns() {
         return invoke("clearPastRuns");

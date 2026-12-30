@@ -476,6 +476,7 @@ final class QuiziteDeployManager
         $env['QUIZITE_DATA_DIR'] = $tempDataDir;
         $env['QUIZITE_DB_ENABLED'] = '0';
         $env['QUIZITE_ALLOW_TEST_CLOCK'] = '1';
+        $env['QUIZITE_ALLOW_TEST_HOOKS'] = '1';
 
         $descriptors = [
             0 => ['pipe', 'r'],
@@ -1385,8 +1386,275 @@ final class QuiziteDeployManager
                 return false;
             }
 
-            $this->httpJson('POST', "{$baseUrl}/api/finish.php", ['action' => 'clear'], $cookie);
             echo "[OK]   B13-B14 history filters, pinned r1 detail, D05 edited-key retry notice, 6/10->4/4 retry, overlap dedupe, archive exclusions, and CSV/JSON summary export parity verified.\n";
+
+            // 6c. Verify M5 B15 (versioned backups, negative rejections, empty-target restore + expired Exam T19)
+            $overlapAttemptId = (string) ($overlapStart['json']['attemptId'] ?? '');
+            $statusBeforeM5 = $this->httpJson('GET', "{$baseUrl}/api/backup.php?action=status", null, $cookie);
+            if ($statusBeforeM5['status'] !== 200 || empty($statusBeforeM5['json']['ok'])) {
+                echo "[FAIL] B15 GET /api/backup.php?action=status failed.\n";
+                return false;
+            }
+
+            // Start an untouched 10-item Exam at 16:00:00Z (kept active in workspace snapshot for T19 restored-expiry test)
+            $this->httpJson('POST', "{$baseUrl}/api/preferences.php", ['examSecondsPerQuestion' => 60, 'confirmIdentification' => false], $cookie);
+            $m5ActiveExam = $this->httpJson('POST', "{$baseUrl}/api/start.php", [
+                'mode' => 'exam', 'bankId' => 'sp301', 'type' => 'mcq', 'count' => 10, 'seed' => 31,
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-30T16:00:00Z']);
+            $m5ExamId = (string) ($m5ActiveExam['json']['attemptId'] ?? '');
+            if ($m5ActiveExam['status'] !== 200 || $m5ExamId === '' || ($m5ActiveExam['json']['deadlineAt'] ?? '') !== '2026-12-30T16:10:00Z') {
+                echo "[FAIL] B15 active Exam setup for backup/restore T19 check failed.\n";
+                return false;
+            }
+
+            // Export full versioned workspace backup
+            $bakExport = $this->httpRequest('GET', "{$baseUrl}/api/backup.php?action=export", null, $cookie);
+            $bakData = json_decode($bakExport['body'], true);
+            if (
+                $bakExport['status'] !== 200
+                || !is_array($bakData)
+                || ($bakData['formatType'] ?? '') !== 'quizite-workspace-backup'
+                || ($bakData['schemaVersion'] ?? '') !== '1'
+                || ($bakData['restorableBackup'] ?? false) !== true
+                || ($bakData['containsCredentials'] ?? true) !== false
+                || empty($bakData['integritySha256'])
+                || str_contains($bakExport['body'], $tempDataDir)
+                || str_contains($bakExport['body'], 'QUIZITE_DB_PASS')
+                || (int) ($bakData['counts']['activeAttempts'] ?? 0) !== 1
+                || (int) ($bakData['counts']['closedResults'] ?? 0) < 3
+            ) {
+                echo "[FAIL] B15 workspace backup export failed structure, content, or credential-exclusion checks.\n";
+                return false;
+            }
+
+            // Negative restore rejection checks on live workspace (T23): damaged JSON, tampered hash, unsupported schema, synthetic summary, REAL B14 JSON, REAL B14 CSV, pre-switch failure
+            $preRejectStatus = $this->httpJson('GET', "{$baseUrl}/api/backup.php?action=status", null, $cookie);
+            $preRejectCounts = $preRejectStatus['json']['counts'] ?? [];
+
+            $rejDamaged = $this->httpJson('POST', "{$baseUrl}/api/backup.php", [
+                'action' => 'restore', 'filename' => 'damaged.json', 'rawContent' => '{"formatType":"quizite-workspace-backup",',
+            ], $cookie);
+
+            $tamperedObj = $bakData;
+            $tamperedObj['tables']['banks'][0]['title'] = 'TAMPERED TITLE';
+            $rejTampered = $this->httpJson('POST', "{$baseUrl}/api/backup.php", [
+                'action' => 'restore', 'filename' => 'tampered.json', 'rawContent' => json_encode($tamperedObj),
+            ], $cookie);
+
+            $badVerObj = $bakData;
+            $badVerObj['schemaVersion'] = '99';
+            $rejVer = $this->httpJson('POST', "{$baseUrl}/api/backup.php", [
+                'action' => 'restore', 'filename' => 'future-v99.json', 'rawContent' => json_encode($badVerObj),
+            ], $cookie);
+
+            $rejSynthSum = $this->httpJson('POST', "{$baseUrl}/api/backup.php", [
+                'action' => 'restore', 'filename' => 'synthetic-summary.json',
+                'rawContent' => json_encode(['exportType' => 'quizite-summary', 'restorableBackup' => false, 'runs' => []]),
+            ], $cookie);
+
+            $rejRealB14Json = $this->httpJson('POST', "{$baseUrl}/api/backup.php", [
+                'action' => 'restore', 'filename' => 'quizite-summary-only-run.json', 'rawContent' => $expJson['body'],
+            ], $cookie);
+
+            $rejRealB14Csv = $this->httpJson('POST', "{$baseUrl}/api/backup.php", [
+                'action' => 'restore', 'filename' => 'quizite-summary-only-run.csv', 'rawContent' => $expCsv['body'],
+            ], $cookie);
+
+            $validPreview = $this->httpJson('POST', "{$baseUrl}/api/backup.php", [
+                'action' => 'preview', 'filename' => 'valid-backup.json', 'rawContent' => $bakExport['body'],
+            ], $cookie);
+
+            $simFailRestore = $this->httpJson('POST', "{$baseUrl}/api/backup.php", [
+                'action' => 'restore', 'filename' => 'valid-backup.json', 'rawContent' => $bakExport['body'],
+            ], $cookie, ['X-Quizite-Test-Hook: restore_pre_switch_fail']);
+
+            $postRejectStatus = $this->httpJson('GET', "{$baseUrl}/api/backup.php?action=status", null, $cookie);
+            if (
+                ($rejDamaged['json']['code'] ?? '') !== 'DAMAGED_BACKUP'
+                || ($rejTampered['json']['code'] ?? '') !== 'INTEGRITY_MISMATCH'
+                || ($rejVer['json']['code'] ?? '') !== 'UNSUPPORTED_SCHEMA_VERSION'
+                || ($rejSynthSum['json']['code'] ?? '') !== 'SUMMARY_EXPORT_NOT_RESTORABLE'
+                || ($rejRealB14Json['json']['code'] ?? '') !== 'SUMMARY_EXPORT_NOT_RESTORABLE'
+                || ($rejRealB14Csv['json']['code'] ?? '') !== 'SUMMARY_EXPORT_NOT_RESTORABLE'
+                || $validPreview['status'] !== 200
+                || empty($validPreview['json']['valid'])
+                || $simFailRestore['status'] !== 500
+                || ($simFailRestore['json']['code'] ?? '') !== 'RESTORE_PRE_SWITCH_FAILED'
+                || ($postRejectStatus['json']['counts'] ?? []) !== $preRejectCounts
+            ) {
+                echo "[FAIL] B15 negative restore rejection, preview cancel, or pre-switch failure guard failed.\n";
+                return false;
+            }
+
+            // Restore exported backup into a BRAND-NEW EMPTY isolated workspace and verify full parity + expired Exam T19!
+            if (in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+                $emptyRestoreDir = $tempDataDir . '/b15_empty_restore';
+                $this->ensureDirectory($emptyRestoreDir);
+                $bakFilePath = $tempDataDir . '/exported_workspace_backup.json';
+                file_put_contents($bakFilePath, $bakExport['body']);
+
+                $b15IsolatedScript = <<<'PHP'
+$outDir = $argv[1];
+$emptyDir = $argv[2];
+$bakFile = $argv[3];
+$srcAttemptId = $argv[4];
+$retryAttemptId = $argv[5];
+$examAttemptId = $argv[6];
+
+putenv("QUIZITE_DATA_DIR={$emptyDir}");
+putenv("QUIZITE_DB_DRIVER=sqlite");
+putenv("QUIZITE_DB_ENABLED=0");
+putenv("QUIZITE_ALLOW_TEST_CLOCK=1");
+putenv("QUIZITE_TEST_NOW=2026-12-30T16:02:00Z");
+
+require_once "{$outDir}/api/includes/storage.php";
+require_once "{$outDir}/api/includes/helper.php";
+require_once "{$outDir}/api/includes/schema_v1.php";
+require_once "{$outDir}/api/includes/db.php";
+require_once "{$outDir}/api/includes/starter_loader.php";
+require_once "{$outDir}/api/includes/content_repository.php";
+require_once "{$outDir}/api/includes/attempt_repository.php";
+require_once "{$outDir}/api/includes/backup_repository.php";
+
+$raw = (string) file_get_contents($bakFile);
+$origBak = json_decode($raw, true);
+$restored = quizite_restore_workspace_backup($raw, "exported_workspace_backup.json");
+if (empty($restored["ok"]) || empty($restored["restored"])) {
+    fwrite(STDERR, "Empty workspace restore failed: " . json_encode($restored) . "\n");
+    exit(1);
+}
+
+$pdo = quizite_open_store_pdo(false);
+if (!$pdo) {
+    fwrite(STDERR, "Restored DB failed to open\n");
+    exit(1);
+}
+
+$reExport = quizite_export_workspace_backup($pdo);
+if (($reExport["integritySha256"] ?? "") !== ($origBak["integritySha256"] ?? "")) {
+    fwrite(STDERR, "Restored empty workspace SHA-256 mismatch\n");
+    exit(1);
+}
+
+$prefs = load_preferences_with_fallback(["confirmIdentification" => true, "examSecondsPerQuestion" => 60]);
+if ($prefs["confirmIdentification"] !== false || $prefs["examSecondsPerQuestion"] !== 60) {
+    fwrite(STDERR, "Restored preferences mismatch: " . json_encode($prefs) . "\n");
+    exit(1);
+}
+
+$srcDetail = quizite_get_result_detail($pdo, $srcAttemptId);
+if (!$srcDetail || (int) $srcDetail["correctCount"] !== 6 || count($srcDetail["retryAttempts"] ?? []) !== 1 || ($srcDetail["retryAttempts"][0]["attemptId"] ?? "") !== $retryAttemptId) {
+    fwrite(STDERR, "Restored history or linked retry parity mismatch\n");
+    exit(1);
+}
+
+// Advance clock past restored Exam deadline (16:10:00Z -> 16:15:00Z) and reopen TWICE (T19)
+putenv("QUIZITE_TEST_NOW=2026-12-30T16:15:00Z");
+$reopen1 = quizite_load_attempt($pdo, $examAttemptId);
+$reopen2 = quizite_load_attempt($pdo, $examAttemptId);
+$resCount = (int) $pdo->query("SELECT COUNT(*) FROM attempt_results WHERE attempt_id = " . $pdo->quote($examAttemptId))->fetchColumn();
+if (
+    empty($reopen1["expired"])
+    || ($reopen1["run"]["correctCount"] ?? -1) !== 0
+    || ($reopen1["run"]["blankCount"] ?? -1) !== 10
+    || ($reopen1["run"]["closeReason"] ?? "") !== "expired"
+    || ($reopen2["run"]["resultId"] ?? "") !== ($reopen1["run"]["resultId"] ?? "")
+    || $resCount !== 1
+) {
+    fwrite(STDERR, "Restored expired Exam T19 check failed: " . json_encode([$reopen1, $reopen2, $resCount]) . "\n");
+    exit(1);
+}
+
+echo "B15_ISOLATED_RESTORE_OK";
+PHP;
+                $b15Res = $this->runProcess([PHP_BINARY, '-r', $b15IsolatedScript, $outDir, $emptyRestoreDir, $bakFilePath, $m4SrcId, $retryAttemptId, $m5ExamId]);
+                if ($b15Res['exitCode'] !== 0 || !str_contains($b15Res['output'], 'B15_ISOLATED_RESTORE_OK')) {
+                    echo "[FAIL] B15 empty-workspace restore or expired-Exam T19 check failed:\n{$b15Res['output']}\n";
+                    return false;
+                }
+            }
+            echo "[OK]   B15 versioned backup export, damaged/version/real-B14-summary rejections, pre-switch failure guard, empty-workspace SHA-256 restore, and expired-Exam T19 verified.\n";
+
+            // 6d. Verify M5 B16 Confirmed Scoped History Deletion (preview/cancel, interrupted delete rollback, selective delete preserving banks & unselected runs, T25)
+            $banksBeforeDel = $this->httpJson('GET', "{$baseUrl}/api/banks.php", null, $cookie);
+            $runsBeforeDel = $this->httpJson('GET', "{$baseUrl}/api/finish.php", null, $cookie);
+            $beforeDelCount = count($runsBeforeDel['json']['runs'] ?? []);
+
+            $delPreview = $this->httpJson('POST', "{$baseUrl}/api/finish.php", [
+                'action'     => 'delete_preview',
+                'scope'      => 'selected',
+                'attemptIds' => [$overlapAttemptId],
+            ], $cookie);
+            if (
+                $delPreview['status'] !== 200
+                || (int) ($delPreview['json']['affectedCount'] ?? -1) !== 1
+                || (int) ($delPreview['json']['remainingCount'] ?? -1) !== ($beforeDelCount - 1)
+            ) {
+                echo "[FAIL] B16 scoped deletion preview returned unexpected scope or counts.\n";
+                return false;
+            }
+
+            // Simulate interrupted deletion -> must return HTTP 500 error and preserve ALL rows!
+            $delFail = $this->httpJson('POST', "{$baseUrl}/api/finish.php", [
+                'action'     => 'delete_selected',
+                'scope'      => 'selected',
+                'attemptIds' => [$overlapAttemptId],
+            ], $cookie, ['X-Quizite-Test-Hook: delete_write_fail']);
+            $runsAfterFail = $this->httpJson('GET', "{$baseUrl}/api/finish.php", null, $cookie);
+            if (
+                $delFail['status'] !== 500
+                || ($delFail['json']['ok'] ?? true) !== false
+                || ($delFail['json']['code'] ?? '') !== 'DELETE_FAILED'
+                || count($runsAfterFail['json']['runs'] ?? []) !== $beforeDelCount
+            ) {
+                echo "[FAIL] B16 interrupted history deletion did not fail safely or dropped records.\n";
+                return false;
+            }
+
+            // Confirm selective deletion of ONLY $overlapAttemptId -> must preserve $m4SrcId, $retryAttemptId, and all banks/questions!
+            $delOk = $this->httpJson('POST', "{$baseUrl}/api/finish.php", [
+                'action'     => 'delete_selected',
+                'scope'      => 'selected',
+                'attemptIds' => [$overlapAttemptId],
+            ], $cookie);
+            $remainingIds = array_map(static fn (array $r): string => (string) ($r['attemptId'] ?? ''), $delOk['json']['runs'] ?? []);
+            $banksAfterDel = $this->httpJson('GET', "{$baseUrl}/api/banks.php", null, $cookie);
+            if (
+                $delOk['status'] !== 200
+                || empty($delOk['json']['ok'])
+                || (int) ($delOk['json']['deletedCount'] ?? 0) !== 1
+                || in_array($overlapAttemptId, $remainingIds, true)
+                || !in_array($m4SrcId, $remainingIds, true)
+                || !in_array($retryAttemptId, $remainingIds, true)
+                || count($banksAfterDel['json']['banks'] ?? []) !== count($banksBeforeDel['json']['banks'] ?? [])
+            ) {
+                echo "[FAIL] B16 selective history deletion failed to isolate deleted run or preserve banks/unselected runs.\n";
+                return false;
+            }
+            echo "[OK]   B16 scoped history deletion verified (preview/cancel, interrupted-delete rollback, selective delete preserving banks & unselected runs).\n";
+
+            // 6e. Verify M5 B17 Legacy Migration Rehearsal (overlapping IDs, conflicting keys, repeat idempotency, real B14 rejection, paired rollback)
+            $rehearsalScript = $this->rootPath('tools/migration-rehearsal.php');
+            if (is_file($rehearsalScript) && in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+                $b17Res = $this->runProcess([PHP_BINARY, $rehearsalScript, '--json']);
+                $b17Json = json_decode($b17Res['output'], true);
+                if (
+                    $b17Res['exitCode'] !== 0
+                    || !is_array($b17Json)
+                    || empty($b17Json['ok'])
+                    || (int) ($b17Json['pass1']['fabricatedResponses'] ?? -1) !== 0
+                    || (int) ($b17Json['pass2Idempotency']['questionsInserted'] ?? -1) !== 0
+                    || (int) ($b17Json['pass2Idempotency']['conflictsRecordedNew'] ?? -1) !== 0
+                    || (int) ($b17Json['pass2Idempotency']['legacySummariesInserted'] ?? -1) !== 0
+                    || empty($b17Json['pairedRollback']['exactParityVerified'])
+                ) {
+                    echo "[FAIL] B17 legacy migration & paired rollback rehearsal failed:\n{$b17Res['output']}\n";
+                    return false;
+                }
+                echo "[OK]   B17 legacy migration rehearsal verified (JSON+DB conflict preservation, 0 fabricated responses, repeat idempotency, 100% paired rollback parity).\n";
+            }
+
+            $this->httpJson('POST', "{$baseUrl}/api/finish.php", ['action' => 'clear'], $cookie);
 
             // 7. Verify B06 idempotent starter bank loading, provenance reconciliation, and SQLite backup in clean subdir
             if (in_array('sqlite', PDO::getAvailableDrivers(), true)) {
@@ -1658,6 +1926,21 @@ const bank = JSON.parse(fs.readFileSync(bankPath, "utf8"));
   assert.ok(expC.content.includes('"quizite-summary","false"'));
   assert.ok(expC.content.includes(parsedJ.runs[0].recordedAt));
 
+  // M5 parity: scoped selective history deletion & summary-export restore rejection
+  const beforeScoped = await engine.getPastRuns();
+  const prevDel = await engine.previewDeleteHistory({ scope: "selected", attemptIds: [exFin.run.attemptId] });
+  assert.strictEqual(prevDel.ok, true);
+  assert.strictEqual(prevDel.affectedCount, 1);
+  const doneDel = await engine.deleteHistory({ scope: "selected", attemptIds: [exFin.run.attemptId] });
+  assert.strictEqual(doneDel.ok, true);
+  assert.strictEqual(doneDel.deletedCount, 1);
+  assert.strictEqual(doneDel.runs.length, beforeScoped.runs.length - 1);
+  assert.strictEqual(doneDel.runs.some((r) => r.attemptId === exFin.run.attemptId), false);
+
+  const staticRejSum = await engine.previewBackupRestore({ rawContent: expC.content, filename: "summary.csv" });
+  assert.strictEqual(staticRejSum.ok, false);
+  assert.strictEqual(staticRejSum.code, "SUMMARY_EXPORT_NOT_RESTORABLE");
+
   const cleared = await engine.clearPastRuns();
   assert.strictEqual(cleared.ok, true);
   assert.strictEqual(cleared.runs.length, 0);
@@ -1674,7 +1957,7 @@ JS;
             return false;
         }
 
-        echo "[OK]   Static engine contract parity verified via Node (Practice, Exam privacy/flags/versions, History filters/detail, Retry, Summary exports).\n";
+        echo "[OK]   Static engine contract parity verified via Node (Practice, Exam privacy/flags/versions, History filters/detail, Retry, Summary exports, Scoped delete).\n";
         return true;
     }
 

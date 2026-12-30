@@ -177,3 +177,27 @@ function quizite_with_write_tx(PDO $pdo, callable $callback)
         throw $e;
     }
 }
+
+/**
+ * Isolated test-only fault-injection gate (for M5 B15 pre-switch restore failure and B16 deletion failure trials).
+ * Always returns false unless QUIZITE_ALLOW_TEST_HOOKS=1 is explicitly enabled in the verification environment.
+ */
+function quizite_is_test_hook_enabled(string $hookName): bool
+{
+    if (getenv('QUIZITE_ALLOW_TEST_HOOKS') !== '1') {
+        return false;
+    }
+
+    $candidates = [
+        $_SERVER['HTTP_X_QUIZITE_TEST_HOOK'] ?? null,
+        getenv('QUIZITE_TEST_HOOK') !== false ? getenv('QUIZITE_TEST_HOOK') : null,
+    ];
+
+    foreach ($candidates as $candidate) {
+        if (is_string($candidate) && trim($candidate) === $hookName) {
+            return true;
+        }
+    }
+
+    return false;
+}

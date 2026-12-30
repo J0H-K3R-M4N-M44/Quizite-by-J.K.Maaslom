@@ -2238,6 +2238,216 @@ function quizite_build_summary_export_csv(array $runs): string
 }
 
 /**
+ * Preview the exact scope and affected runs for a confirmed history deletion without mutating storage (B16/S21/T25).
+ *
+ * @param array<string, mixed> $input
+ * @return array<string, mixed>
+ */
+function quizite_preview_history_deletion(PDO $pdo, array $input): array
+{
+    $scope = strtolower(trim((string) ($input['scope'] ?? 'selected')));
+    if (!in_array($scope, ['selected', 'filtered', 'all'], true)) {
+        $scope = 'selected';
+    }
+
+    $allRuns = quizite_list_results($pdo, [], false);
+    $totalSavedCount = count($allRuns);
+    $byAttemptId = [];
+    foreach ($allRuns as $run) {
+        $aid = (string) ($run['attemptId'] ?? '');
+        if ($aid !== '') {
+            $byAttemptId[$aid] = $run;
+        }
+    }
+
+    $matchedRuns = [];
+    $scopeLabel = '';
+
+    if ($scope === 'selected') {
+        $rawIds = isset($input['attemptIds']) && is_array($input['attemptIds']) ? $input['attemptIds'] : [];
+        $seen = [];
+        foreach ($rawIds as $rawId) {
+            $aid = trim((string) $rawId);
+            if ($aid !== '' && isset($byAttemptId[$aid]) && !isset($seen[$aid])) {
+                $seen[$aid] = true;
+                $matchedRuns[] = $byAttemptId[$aid];
+            }
+        }
+        $scopeLabel = count($matchedRuns) === 1
+            ? '1 selected saved result'
+            : (count($matchedRuns) . ' selected saved results');
+    } elseif ($scope === 'filtered') {
+        $filters = isset($input['filters']) && is_array($input['filters']) ? $input['filters'] : [];
+        $cleanFilters = [
+            'bankId'   => isset($filters['bankId']) ? trim((string) $filters['bankId']) : 'all',
+            'mode'     => isset($filters['mode']) ? strtolower(trim((string) $filters['mode'])) : 'all',
+            'dateFrom' => quizite_normalize_date_filter(isset($filters['dateFrom']) ? (string) $filters['dateFrom'] : null),
+            'dateTo'   => quizite_normalize_date_filter(isset($filters['dateTo']) ? (string) $filters['dateTo'] : null),
+        ];
+        $matchedRuns = quizite_list_results($pdo, $cleanFilters, false);
+        $parts = [];
+        if ($cleanFilters['bankId'] !== '' && $cleanFilters['bankId'] !== 'all') {
+            $parts[] = 'bank ' . $cleanFilters['bankId'];
+        }
+        if (in_array($cleanFilters['mode'], ['practice', 'exam'], true)) {
+            $parts[] = $cleanFilters['mode'] . ' mode';
+        }
+        if ($cleanFilters['dateFrom'] !== '' || $cleanFilters['dateTo'] !== '') {
+            $parts[] = 'date ' . ($cleanFilters['dateFrom'] ?: 'any') . ' to ' . ($cleanFilters['dateTo'] ?: 'any');
+        }
+        $filterDesc = empty($parts) ? 'all saved runs' : implode(', ', $parts);
+        $scopeLabel = 'Filtered history (' . $filterDesc . ')';
+    } else {
+        $matchedRuns = $allRuns;
+        $scopeLabel = 'All saved run history';
+    }
+
+    // Optional explicit legacy summary IDs (or all legacy summaries when scope === 'all' and includeLegacy !== false)
+    $matchedLegacyIds = [];
+    $rawLegacyIds = isset($input['legacySummaryIds']) && is_array($input['legacySummaryIds']) ? $input['legacySummaryIds'] : [];
+    if (!empty($rawLegacyIds)) {
+        $allLegacyStmt = $pdo->query('SELECT id FROM legacy_summaries');
+        $validLegacy = [];
+        foreach (($allLegacyStmt ? $allLegacyStmt->fetchAll() : []) as $lr) {
+            $validLegacy[(string) $lr['id']] = true;
+        }
+        foreach ($rawLegacyIds as $lid) {
+            $cleanLid = trim((string) $lid);
+            if ($cleanLid !== '' && isset($validLegacy[$cleanLid]) && !in_array($cleanLid, $matchedLegacyIds, true)) {
+                $matchedLegacyIds[] = $cleanLid;
+            }
+        }
+    } elseif ($scope === 'all' && !empty($input['includeLegacySummaries'])) {
+        $allLegacyStmt = $pdo->query('SELECT id FROM legacy_summaries ORDER BY id ASC');
+        foreach (($allLegacyStmt ? $allLegacyStmt->fetchAll() : []) as $lr) {
+            $matchedLegacyIds[] = (string) $lr['id'];
+        }
+    }
+
+    $affectedAttemptIds = [];
+    $affectedSummaries = [];
+    foreach ($matchedRuns as $run) {
+        $aid = (string) $run['attemptId'];
+        $affectedAttemptIds[] = $aid;
+        $affectedSummaries[] = [
+            'attemptId'  => $aid,
+            'resultId'   => (string) ($run['resultId'] ?? ('res-' . $aid)),
+            'bankId'     => (string) ($run['bankId'] ?? 'sp301'),
+            'bankTitle'  => (string) ($run['bankTitle'] ?? $run['bankId'] ?? 'SP 301'),
+            'mode'       => (string) ($run['mode'] ?? 'practice'),
+            'score'      => (int) ($run['score'] ?? 0),
+            'total'      => (int) ($run['total'] ?? 0),
+            'accuracy'   => (int) ($run['accuracy'] ?? 0),
+            'recordedAt' => (string) ($run['recordedAt'] ?? ''),
+        ];
+    }
+
+    return [
+        'ok'                       => true,
+        'scope'                    => $scope,
+        'scopeLabel'               => $scopeLabel,
+        'affectedCount'            => count($affectedAttemptIds) + count($matchedLegacyIds),
+        'affectedAttemptCount'     => count($affectedAttemptIds),
+        'affectedLegacyCount'      => count($matchedLegacyIds),
+        'affectedAttemptIds'       => $affectedAttemptIds,
+        'affectedLegacySummaryIds' => $matchedLegacyIds,
+        'affectedRuns'             => $affectedSummaries,
+        'totalSavedCount'          => $totalSavedCount,
+        'remainingCount'           => max(0, $totalSavedCount - count($affectedAttemptIds)),
+        'preservedGuarantee'       => 'Question banks, authored questions, immutable revisions, active in-progress sessions, and all unselected history runs will be preserved.',
+    ];
+}
+
+/**
+ * Atomically delete ONLY the confirmed scope of saved history runs, never touching banks, questions,
+ * active attempts, or unselected history results (B16/S21/R17/T25).
+ *
+ * @param array<string, mixed> $input
+ * @return array<string, mixed>
+ */
+function quizite_delete_scoped_history(PDO $pdo, array $input): array
+{
+    $preview = quizite_preview_history_deletion($pdo, $input);
+    $attemptIds = (array) ($preview['affectedAttemptIds'] ?? []);
+    $legacyIds = (array) ($preview['affectedLegacySummaryIds'] ?? []);
+    $scope = (string) ($preview['scope'] ?? 'selected');
+
+    if (empty($attemptIds) && empty($legacyIds)) {
+        return [
+            'ok'         => false,
+            'httpStatus' => 422,
+            'code'       => 'NOTHING_SELECTED',
+            'error'      => 'No saved results matched the selected deletion scope.',
+        ];
+    }
+
+    $deletedAttempts = 0;
+    $deletedLegacy = 0;
+
+    try {
+        quizite_with_write_tx($pdo, static function (PDO $tx) use ($attemptIds, $legacyIds, &$deletedAttempts, &$deletedLegacy): void {
+            if (!empty($attemptIds)) {
+                $placeholders = implode(', ', array_fill(0, count($attemptIds), '?'));
+
+                // Gather child attempt_item IDs so their receipts are cleaned up cleanly with the deleted run
+                $itemStmt = $tx->prepare("SELECT id FROM attempt_items WHERE attempt_id IN ({$placeholders})");
+                $itemStmt->execute($attemptIds);
+                $itemIds = array_map(static fn (array $r): string => (string) $r['id'], $itemStmt->fetchAll());
+
+                $tx->prepare("DELETE FROM attempt_results WHERE attempt_id IN ({$placeholders})")
+                    ->execute($attemptIds);
+
+                // Delete ONLY closed attempts matching the exact selected IDs (never active sessions)
+                $delAtt = $tx->prepare("DELETE FROM attempts WHERE id IN ({$placeholders}) AND status = 'closed'");
+                $delAtt->execute($attemptIds);
+                $deletedAttempts = $delAtt->rowCount();
+
+                // Clean up operation receipts belonging strictly to deleted attempts/items
+                $tx->prepare("DELETE FROM operation_receipts WHERE entity_type = 'attempt_finish' AND entity_id IN ({$placeholders})")
+                    ->execute($attemptIds);
+                if (!empty($itemIds)) {
+                    $itemPh = implode(', ', array_fill(0, count($itemIds), '?'));
+                    $tx->prepare("DELETE FROM operation_receipts WHERE entity_type IN ('attempt_response', 'attempt_flag') AND entity_id IN ({$itemPh})")
+                        ->execute($itemIds);
+                }
+            }
+
+            if (!empty($legacyIds)) {
+                $legPh = implode(', ', array_fill(0, count($legacyIds), '?'));
+                $delLeg = $tx->prepare("DELETE FROM legacy_summaries WHERE id IN ({$legPh})");
+                $delLeg->execute($legacyIds);
+                $deletedLegacy = $delLeg->rowCount();
+            }
+
+            // Test-only write-interruption hook (verifies transaction rollback preserves all data, T25)
+            if (quizite_is_test_hook_enabled('delete_write_fail')) {
+                throw new RuntimeException('Simulated storage interruption during history deletion. Existing records were preserved.');
+            }
+        });
+    } catch (Throwable $e) {
+        return [
+            'ok'         => false,
+            'httpStatus' => 500,
+            'code'       => 'DELETE_FAILED',
+            'error'      => 'Unable to delete selected history records. Existing records were preserved.',
+        ];
+    }
+
+    if ($scope === 'all') {
+        clear_past_runs_with_fallback();
+    }
+
+    return [
+        'ok'                 => true,
+        'scope'              => $scope,
+        'deletedCount'       => $deletedAttempts + $deletedLegacy,
+        'deletedAttemptIds'  => $attemptIds,
+        'deletedLegacyIds'   => $legacyIds,
+        'remainingCount'     => count(quizite_list_results($pdo, [], false)),
+    ];
+}
+
+/**
  * Clear stored closed/abandoned attempts and results from the v1 database without touching banks or active attempts.
  */
 function quizite_clear_v1_results(PDO $pdo): bool

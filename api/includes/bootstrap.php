@@ -58,6 +58,8 @@ require_once __DIR__ . '/db.php';
 require_once __DIR__ . '/starter_loader.php';
 require_once __DIR__ . '/content_repository.php';
 require_once __DIR__ . '/attempt_repository.php';
+require_once __DIR__ . '/backup_repository.php';
+require_once __DIR__ . '/migration_repository.php';
 
 if (!isset($_SESSION['sp301'])) {
     $defaultPrefs = [

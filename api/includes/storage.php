@@ -441,8 +441,75 @@ function normalize_exam_seconds_per_question($value): int
 }
 
 /**
+ * Read preferences from v1_user_preferences without creating a new database file on read.
+ */
+function quizite_load_v1_preferences(PDO $pdo): ?array
+{
+    try {
+        $stmt = $pdo->prepare(
+            'SELECT confirm_identification, exam_seconds_per_question
+             FROM v1_user_preferences
+             WHERE profile_key = :pk
+             LIMIT 1'
+        );
+        $stmt->execute([':pk' => 'default']);
+        $row = $stmt->fetch();
+        if ($row === false) {
+            return null;
+        }
+
+        return [
+            'confirmIdentification'  => !empty($row['confirm_identification']),
+            'examSecondsPerQuestion' => normalize_exam_seconds_per_question($row['exam_seconds_per_question'] ?? 60),
+        ];
+    } catch (Throwable $e) {
+        return null;
+    }
+}
+
+/**
+ * Upsert preferences into v1_user_preferences (SQLite and MySQL compatible).
+ */
+function quizite_save_v1_preferences(PDO $pdo, array $preferences): bool
+{
+    $confirmId = !empty($preferences['confirmIdentification']) ? 1 : 0;
+    $secondsPerQuestion = normalize_exam_seconds_per_question($preferences['examSecondsPerQuestion'] ?? 60);
+    $now = function_exists('quizite_iso_from_ts') && function_exists('quizite_now_ts')
+        ? quizite_iso_from_ts(quizite_now_ts())
+        : gmdate('Y-m-d\TH:i:s\Z');
+
+    try {
+        $driver = (string) $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+        if ($driver === 'mysql') {
+            $sql = 'INSERT INTO v1_user_preferences (profile_key, confirm_identification, exam_seconds_per_question, updated_at)
+                    VALUES (:pk, :ci, :sec, :u)
+                    ON DUPLICATE KEY UPDATE
+                        confirm_identification = VALUES(confirm_identification),
+                        exam_seconds_per_question = VALUES(exam_seconds_per_question),
+                        updated_at = VALUES(updated_at)';
+        } else {
+            $sql = 'INSERT INTO v1_user_preferences (profile_key, confirm_identification, exam_seconds_per_question, updated_at)
+                    VALUES (:pk, :ci, :sec, :u)
+                    ON CONFLICT(profile_key) DO UPDATE SET
+                        confirm_identification = excluded.confirm_identification,
+                        exam_seconds_per_question = excluded.exam_seconds_per_question,
+                        updated_at = excluded.updated_at';
+        }
+        $stmt = $pdo->prepare($sql);
+        return $stmt->execute([
+            ':pk'  => 'default',
+            ':ci'  => $confirmId,
+            ':sec' => $secondsPerQuestion,
+            ':u'   => $now,
+        ]);
+    } catch (Throwable $e) {
+        return false;
+    }
+}
+
+/**
  * Load user preferences read-only without hidden writes on read:
- * runtime JSON -> MySQL backup -> bundled api/data/preferences.json -> defaults.
+ * existing v1 store -> runtime JSON -> legacy MySQL backup -> bundled api/data/preferences.json -> defaults.
  */
 function load_preferences_with_fallback(array $defaults): array
 {
@@ -450,6 +517,20 @@ function load_preferences_with_fallback(array $defaults): array
         'confirmIdentification'  => !empty($defaults['confirmIdentification']),
         'examSecondsPerQuestion' => normalize_exam_seconds_per_question($defaults['examSecondsPerQuestion'] ?? 60),
     ];
+
+    if (function_exists('quizite_open_store_pdo')) {
+        try {
+            $v1Pdo = quizite_open_store_pdo(false);
+            if ($v1Pdo instanceof PDO) {
+                $v1Prefs = quizite_load_v1_preferences($v1Pdo);
+                if (is_array($v1Prefs)) {
+                    return $v1Prefs;
+                }
+            }
+        } catch (Throwable $e) {
+            // Fall through cleanly to JSON/legacy stores
+        }
+    }
 
     $applyJsonPrefs = static function (array $source, array $base): array {
         if (array_key_exists('confirmIdentification', $source)) {
@@ -531,7 +612,7 @@ function save_preferences_to_mysql(array $preferences): bool
 }
 
 /**
- * Save preferences to runtime JSON first, then mirror to PDO MySQL if available.
+ * Save preferences to v1 store (SQLite/MySQL) + runtime JSON + legacy MySQL fallback if available.
  */
 function save_preferences_with_fallback(array $preferences): array
 {
@@ -540,11 +621,23 @@ function save_preferences_with_fallback(array $preferences): array
         'examSecondsPerQuestion' => normalize_exam_seconds_per_question($preferences['examSecondsPerQuestion'] ?? 60),
     ];
 
+    $v1Ok = false;
+    if (function_exists('quizite_open_store_pdo')) {
+        try {
+            $v1Pdo = quizite_open_store_pdo(true);
+            if ($v1Pdo instanceof PDO) {
+                $v1Ok = quizite_save_v1_preferences($v1Pdo, $clean);
+            }
+        } catch (Throwable $e) {
+            $v1Ok = false;
+        }
+    }
+
     $jsonOk = write_json_store('preferences.json', $clean);
     $dbOk   = save_preferences_to_mysql($clean);
 
-    if (!$jsonOk && !$dbOk) {
-        throw new RuntimeException('Failed to save preferences to both JSON and MySQL.');
+    if (!$v1Ok && !$jsonOk && !$dbOk) {
+        throw new RuntimeException('Failed to save preferences to local storage.');
     }
 
     return $clean;

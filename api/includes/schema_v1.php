@@ -234,6 +234,31 @@ function quizite_apply_schema_v1(PDO $pdo): void
         }
     }
 
+    $existingMeta = [];
+    $metaStmt = $pdo->query('SELECT meta_key, meta_value FROM schema_meta');
+    if ($metaStmt) {
+        foreach ($metaStmt->fetchAll() as $mRow) {
+            $existingMeta[(string) $mRow['meta_key']] = (string) $mRow['meta_value'];
+        }
+    }
+
+    $desiredMeta = [
+        'schema_version' => QUIZITE_SCHEMA_VERSION,
+        'storage_driver' => $driver,
+    ];
+
+    $needsUpdate = false;
+    foreach ($desiredMeta as $k => $v) {
+        if (($existingMeta[$k] ?? null) !== $v) {
+            $needsUpdate = true;
+            break;
+        }
+    }
+
+    if (!$needsUpdate) {
+        return;
+    }
+
     $now = gmdate('c');
     if ($driver === 'mysql') {
         $stmt = $pdo->prepare(
@@ -249,6 +274,9 @@ function quizite_apply_schema_v1(PDO $pdo): void
         );
     }
 
-    $stmt->execute([':k' => 'schema_version', ':v' => QUIZITE_SCHEMA_VERSION, ':u' => $now]);
-    $stmt->execute([':k' => 'storage_driver', ':v' => $driver, ':u' => $now]);
+    foreach ($desiredMeta as $k => $v) {
+        if (($existingMeta[$k] ?? null) !== $v) {
+            $stmt->execute([':k' => $k, ':v' => $v, ':u' => $now]);
+        }
+    }
 }

@@ -26,7 +26,8 @@
           "preferences": "api/preferences.php",
           "finish": "api/finish.php",
           "banks": "api/banks.php",
-          "questions": "api/questions.php"
+          "questions": "api/questions.php",
+          "backup": "api/backup.php"
         },
         "staticDataUrl": "data/questions.json",
         "staticEngineScript": "assets/js/static-engine.js",
@@ -34,6 +35,7 @@
           "serverAuthoritative": true,
           "keysHiddenFromClient": true,
           "authoringSupported": true,
+          "backupSupported": true,
           "storageLabel": "SQLite v1 local store (outside public web files)",
           "notice": ""
         }
@@ -52,6 +54,7 @@
         { "from": "api/finish.php", "to": "api/finish.php" },
         { "from": "api/banks.php", "to": "api/banks.php" },
         { "from": "api/questions.php", "to": "api/questions.php" },
+        { "from": "api/backup.php", "to": "api/backup.php" },
         { "from": "api/includes/bootstrap.php", "to": "api/includes/bootstrap.php" },
         { "from": "api/includes/helper.php", "to": "api/includes/helper.php" },
         { "from": "api/includes/storage.php", "to": "api/includes/storage.php" },
@@ -60,6 +63,8 @@
         { "from": "api/includes/starter_loader.php", "to": "api/includes/starter_loader.php" },
         { "from": "api/includes/content_repository.php", "to": "api/includes/content_repository.php" },
         { "from": "api/includes/attempt_repository.php", "to": "api/includes/attempt_repository.php" },
+        { "from": "api/includes/backup_repository.php", "to": "api/includes/backup_repository.php" },
+        { "from": "api/includes/migration_repository.php", "to": "api/includes/migration_repository.php" },
         { "from": "api/data/questions.json", "to": "api/data/questions.json" },
         { "from": "api/data/preferences.json", "to": "api/data/preferences.json" },
         { "from": "api/data/runs.json", "to": "api/data/runs.json" },
@@ -101,7 +106,8 @@
           "preferences": "",
           "finish": "",
           "banks": "",
-          "questions": ""
+          "questions": "",
+          "backup": ""
         },
         "staticDataUrl": "data/questions.json",
         "staticEngineScript": "assets/js/static-engine.js",
@@ -109,6 +115,7 @@
           "serverAuthoritative": false,
           "keysHiddenFromClient": false,
           "authoringSupported": false,
+          "backupSupported": false,
           "storageLabel": "browser localStorage (this device only)",
           "notice": "Static Preview Mode: Runs entirely in your browser and stores history in localStorage. Answer keys are loaded client-side and authoring is read-only; use PHP Host for full authoring, hidden exam keys, and SQLite persistence."
         }

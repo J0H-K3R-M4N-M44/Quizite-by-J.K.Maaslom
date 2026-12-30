@@ -4,6 +4,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const capabilities = runtime.capabilities || {};
   const storageLabel = capabilities.storageLabel || "SQLite v1 local store";
   const authoringSupported = capabilities.authoringSupported !== false;
+  const backupSupported = capabilities.backupSupported !== false;
 
   const DEFAULT_EXAM_SECONDS_PER_QUESTION = 60;
   const EXAM_WARNING_THRESHOLD_SEC = 15;
@@ -44,6 +45,11 @@ document.addEventListener("DOMContentLoaded", () => {
     finishOperationId: null,
     pastRuns: [],
     historyFilters: { bankId: "all", mode: "all", dateFrom: "", dateTo: "" },
+    selectedHistoryIds: new Set(),
+    pendingDeleteRequest: null,
+    pendingRestoreRaw: null,
+    pendingRestoreFilename: "",
+    pendingRestorePreview: null,
     lastSummaryRun: null,
     selectedDetailRun: null,
     pendingRetrySourceId: null,
@@ -79,7 +85,8 @@ document.addEventListener("DOMContentLoaded", () => {
     library: document.getElementById("library-view"),
     stage: document.getElementById("stage-view"),
     summary: document.getElementById("summary-view"),
-    history: document.getElementById("history-view")
+    history: document.getElementById("history-view"),
+    data: document.getElementById("data-view")
   };
 
   // Top bar stats
@@ -262,6 +269,41 @@ document.addEventListener("DOMContentLoaded", () => {
   const retryOpenLibraryBtn = document.getElementById("retry-open-library-btn");
   const retryConfirmBtn = document.getElementById("retry-confirm-btn");
 
+  // Scoped History Deletion (B16 / S21 / T25)
+  const historySelectedCount = document.getElementById("history-selected-count");
+  const historySelectVisibleBtn = document.getElementById("history-select-visible-btn");
+  const historyClearSelectionBtn = document.getElementById("history-clear-selection-btn");
+  const deleteSelectedHistoryBtn = document.getElementById("delete-selected-history-btn");
+  const deleteFilteredHistoryBtn = document.getElementById("delete-filtered-history-btn");
+  const deleteHistoryModal = document.getElementById("delete-history-modal");
+  const deleteModalSummary = document.getElementById("delete-modal-summary");
+  const deleteModalGuarantee = document.getElementById("delete-modal-guarantee");
+  const deleteModalList = document.getElementById("delete-modal-list");
+  const deleteModalError = document.getElementById("delete-modal-error");
+  const deleteModalErrorText = document.getElementById("delete-modal-error-text");
+  const deleteHistoryCancelBtn = document.getElementById("delete-history-cancel-btn");
+  const deleteHistoryConfirmBtn = document.getElementById("delete-history-confirm-btn");
+
+  // Backup, Restore & Data Integrity View (B15 / B17)
+  const refreshDataStatusBtn = document.getElementById("refresh-data-status-btn");
+  const dataStatusNote = document.getElementById("data-status-note");
+  const dataBanksCount = document.getElementById("data-banks-count");
+  const dataQuestionsCount = document.getElementById("data-questions-count");
+  const dataResultsCount = document.getElementById("data-results-count");
+  const dataConflictsCount = document.getElementById("data-conflicts-count");
+  const downloadBackupBtn = document.getElementById("download-backup-btn");
+  const restoreFileInput = document.getElementById("restore-file-input");
+  const previewRestoreBtn = document.getElementById("preview-restore-btn");
+  const restoreErrorBanner = document.getElementById("restore-error-banner");
+  const restoreErrorText = document.getElementById("restore-error-text");
+  const restorePreviewBox = document.getElementById("restore-preview-box");
+  const restorePreviewMeta = document.getElementById("restore-preview-meta");
+  const restorePreviewCounts = document.getElementById("restore-preview-counts");
+  const restoreCancelBtn = document.getElementById("restore-cancel-btn");
+  const restoreConfirmBtn = document.getElementById("restore-confirm-btn");
+  const dataConflictsList = document.getElementById("data-conflicts-list");
+  const dataLegacySummariesList = document.getElementById("data-legacy-summaries-list");
+
   // Init runtime notices
   if (runtimeModeNotice && capabilities.notice) {
     runtimeModeNotice.textContent = capabilities.notice;
@@ -273,6 +315,9 @@ document.addEventListener("DOMContentLoaded", () => {
   if (!authoringSupported) {
     toggleNewBankBtn.disabled = true;
     addQuestionBtn.disabled = true;
+  }
+  if (!backupSupported && downloadBackupBtn) {
+    downloadBackupBtn.disabled = true;
   }
 
   function isTypingElement(el) {
@@ -286,7 +331,8 @@ document.addEventListener("DOMContentLoaded", () => {
       !previewModal.classList.contains("is-hidden") ||
       !finishModal.classList.contains("is-hidden") ||
       !abandonModal.classList.contains("is-hidden") ||
-      !retryModal.classList.contains("is-hidden")
+      !retryModal.classList.contains("is-hidden") ||
+      (deleteHistoryModal && !deleteHistoryModal.classList.contains("is-hidden"))
     );
   }
 
@@ -321,6 +367,8 @@ document.addEventListener("DOMContentLoaded", () => {
       loadPastRuns();
     } else if (viewName === "library") {
       loadLibraryBanks();
+    } else if (viewName === "data") {
+      loadWorkspaceDataStatus();
     } else if (viewName === "hero") {
       refreshEligibilityCount();
       checkForActiveAttempt();
@@ -2271,9 +2319,33 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  function updateHistorySelectionControls() {
+    const visibleIds = new Set(
+      (state.pastRuns || []).map((r) => (r && r.attemptId ? String(r.attemptId) : "")).filter(Boolean)
+    );
+    // Keep only selections that still exist in visible runs
+    Array.from(state.selectedHistoryIds).forEach((id) => {
+      if (!visibleIds.has(id)) {
+        state.selectedHistoryIds.delete(id);
+      }
+    });
+    const count = state.selectedHistoryIds.size;
+    if (historySelectedCount) {
+      historySelectedCount.textContent = `${count} selected`;
+    }
+    if (deleteSelectedHistoryBtn) {
+      deleteSelectedHistoryBtn.disabled = count === 0;
+    }
+    if (deleteFilteredHistoryBtn) {
+      deleteFilteredHistoryBtn.disabled = visibleIds.size === 0;
+    }
+  }
+
   function renderHistoryList(runs) {
     historyList.replaceChildren();
     if (!Array.isArray(runs) || runs.length === 0) {
+      state.selectedHistoryIds.clear();
+      updateHistorySelectionControls();
       const emptyNote = document.createElement("p");
       emptyNote.className = "helper-note";
       const hasFilters =
@@ -2312,15 +2384,47 @@ document.addEventListener("DOMContentLoaded", () => {
 
       const card = document.createElement("article");
       card.className = "history-item";
+      if (run.attemptId && state.selectedHistoryIds.has(String(run.attemptId))) {
+        card.classList.add("is-selected");
+      }
 
       const head = document.createElement("div");
       head.className = "history-item-head";
-      const scoreTitle = document.createElement("strong");
-      scoreTitle.textContent = `${modeLabel}${retryTag} • ${score} / ${total} (${pct}%)`;
+
+      if (run.attemptId) {
+        const selectLabel = document.createElement("label");
+        selectLabel.className = "history-select-label";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.className = "history-select-checkbox";
+        cb.value = String(run.attemptId);
+        cb.checked = state.selectedHistoryIds.has(String(run.attemptId));
+        cb.setAttribute("aria-label", `Select ${modeLabel} result ${score}/${total} from ${dateLabel}`);
+        cb.addEventListener("change", () => {
+          const id = String(run.attemptId);
+          if (cb.checked) {
+            state.selectedHistoryIds.add(id);
+            card.classList.add("is-selected");
+          } else {
+            state.selectedHistoryIds.delete(id);
+            card.classList.remove("is-selected");
+          }
+          updateHistorySelectionControls();
+        });
+        const scoreTitle = document.createElement("strong");
+        scoreTitle.textContent = `${modeLabel}${retryTag} • ${score} / ${total} (${pct}%)`;
+        selectLabel.append(cb, scoreTitle);
+        head.appendChild(selectLabel);
+      } else {
+        const scoreTitle = document.createElement("strong");
+        scoreTitle.textContent = `${modeLabel}${retryTag} • ${score} / ${total} (${pct}%)`;
+        head.appendChild(scoreTitle);
+      }
+
       const topicBadge = document.createElement("span");
       topicBadge.className = "badge badge-topic";
       topicBadge.textContent = `${bankLabel} · ${topicLabel}`;
-      head.append(scoreTitle, topicBadge);
+      head.appendChild(topicBadge);
 
       const meta = document.createElement("div");
       meta.className = "history-meta";
@@ -2372,6 +2476,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
       historyList.appendChild(card);
     });
+
+    updateHistorySelectionControls();
   }
 
   async function loadPastRuns() {
@@ -2630,27 +2736,351 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  clearHistoryBtn.addEventListener("click", async () => {
-    if (state.pastRuns.length === 0) {
-      historyStatusNote.textContent = "Past runs history is already empty.";
-      return;
-    }
-    const confirmed = window.confirm(`Clear all saved past runs from ${storageLabel}? This cannot be undone.`);
-    if (!confirmed) return;
+  // ---------------------------------------------------------------------------
+  // Confirmed Scoped History Deletion (B16 / S21 / R17 / T25)
+  // ---------------------------------------------------------------------------
 
-    clearHistoryBtn.disabled = true;
-    historyStatusNote.textContent = "Clearing run history...";
-    try {
-      const data = await client.clearPastRuns();
-      state.pastRuns = Array.isArray(data.runs) ? data.runs : [];
-      renderHistoryList(state.pastRuns);
-      historyStatusNote.textContent = "Past runs history cleared.";
-    } catch (error) {
-      historyStatusNote.textContent = `Could not clear history: ${error.message}`;
-    } finally {
-      clearHistoryBtn.disabled = false;
+  function closeDeleteHistoryModal() {
+    if (deleteHistoryModal) {
+      deleteHistoryModal.classList.add("is-hidden");
     }
+    if (deleteModalError) {
+      deleteModalError.classList.add("is-hidden");
+      deleteModalErrorText.textContent = "";
+    }
+    state.pendingDeleteRequest = null;
+    if (state.lastFocusedBeforeModal && typeof state.lastFocusedBeforeModal.focus === "function") {
+      state.lastFocusedBeforeModal.focus();
+    }
+  }
+
+  async function openDeleteHistoryModal(requestPayload, triggerEl) {
+    state.lastFocusedBeforeModal = triggerEl || document.activeElement;
+    if (deleteModalError) {
+      deleteModalError.classList.add("is-hidden");
+      deleteModalErrorText.textContent = "";
+    }
+    try {
+      const preview = await client.previewDeleteHistory(requestPayload);
+      if (!preview || !preview.ok) {
+        historyStatusNote.textContent = (preview && preview.error) || "Could not preview deletion scope.";
+        return;
+      }
+      const affected = Number(preview.affectedCount || 0);
+      if (affected === 0) {
+        historyStatusNote.textContent = "No saved runs match that deletion scope.";
+        return;
+      }
+
+      state.pendingDeleteRequest = Object.assign({}, requestPayload, {
+        attemptIds: Array.isArray(preview.affectedAttemptIds) ? preview.affectedAttemptIds : requestPayload.attemptIds,
+        returnFilters: readHistoryFiltersFromUi()
+      });
+
+      deleteModalSummary.textContent =
+        `Scope: ${preview.scopeLabel || requestPayload.scope}. Permanently delete ${affected} saved result${affected === 1 ? "" : "s"}? ${Number(preview.remainingCount || 0)} other saved result(s) will remain.`;
+      deleteModalGuarantee.textContent =
+        preview.preservedGuarantee ||
+        "Question banks, authored questions, revisions, active sessions, and unselected runs will not be modified.";
+
+      deleteModalList.replaceChildren();
+      const previewRuns = Array.isArray(preview.affectedRuns) ? preview.affectedRuns : [];
+      previewRuns.slice(0, 10).forEach((run) => {
+        const li = document.createElement("li");
+        const modeLabel = run.mode === "exam" ? "Exam Sim" : "Practice";
+        li.textContent = `${modeLabel} • ${run.bankTitle || run.bankId || "SP 301"} • ${run.score}/${run.total} (${run.accuracy}%) • ${formatDateLabel(run.recordedAt)}`;
+        deleteModalList.appendChild(li);
+      });
+      if (previewRuns.length > 10) {
+        const moreLi = document.createElement("li");
+        moreLi.textContent = `...and ${previewRuns.length - 10} more matching result(s).`;
+        deleteModalList.appendChild(moreLi);
+      }
+
+      deleteHistoryConfirmBtn.disabled = false;
+      deleteHistoryConfirmBtn.textContent = `Delete ${affected} Result${affected === 1 ? "" : "s"}`;
+      deleteHistoryModal.classList.remove("is-hidden");
+      // Always focus safe Cancel action first (S21/S23/T25)
+      deleteHistoryCancelBtn.focus();
+    } catch (error) {
+      historyStatusNote.textContent = `Could not prepare history deletion: ${error.message}`;
+    }
+  }
+
+  if (historySelectVisibleBtn) {
+    historySelectVisibleBtn.addEventListener("click", () => {
+      (state.pastRuns || []).forEach((run) => {
+        if (run && run.attemptId) state.selectedHistoryIds.add(String(run.attemptId));
+      });
+      renderHistoryList(state.pastRuns);
+    });
+  }
+
+  if (historyClearSelectionBtn) {
+    historyClearSelectionBtn.addEventListener("click", () => {
+      state.selectedHistoryIds.clear();
+      renderHistoryList(state.pastRuns);
+    });
+  }
+
+  if (deleteSelectedHistoryBtn) {
+    deleteSelectedHistoryBtn.addEventListener("click", () => {
+      const ids = Array.from(state.selectedHistoryIds);
+      if (ids.length === 0) return;
+      openDeleteHistoryModal({ scope: "selected", attemptIds: ids }, deleteSelectedHistoryBtn);
+    });
+  }
+
+  if (deleteFilteredHistoryBtn) {
+    deleteFilteredHistoryBtn.addEventListener("click", () => {
+      openDeleteHistoryModal({ scope: "filtered", filters: readHistoryFiltersFromUi() }, deleteFilteredHistoryBtn);
+    });
+  }
+
+  clearHistoryBtn.addEventListener("click", () => {
+    openDeleteHistoryModal({ scope: "all" }, clearHistoryBtn);
   });
+
+  if (deleteHistoryCancelBtn) {
+    deleteHistoryCancelBtn.addEventListener("click", closeDeleteHistoryModal);
+  }
+
+  if (deleteHistoryConfirmBtn) {
+    deleteHistoryConfirmBtn.addEventListener("click", async () => {
+      if (!state.pendingDeleteRequest) return;
+      const req = state.pendingDeleteRequest;
+      deleteHistoryConfirmBtn.disabled = true;
+      deleteModalError.classList.add("is-hidden");
+      deleteModalErrorText.textContent = "";
+
+      try {
+        const res = await client.deleteHistory(req);
+        if (!res || !res.ok) {
+          throw new Error((res && res.error) || "History deletion failed.");
+        }
+        (res.deletedAttemptIds || []).forEach((id) => state.selectedHistoryIds.delete(String(id)));
+        state.pastRuns = Array.isArray(res.runs) ? res.runs : [];
+        closeDeleteHistoryModal();
+        renderHistoryList(state.pastRuns);
+        const delCount = Number(res.deletedCount || 0);
+        historyStatusNote.textContent = `Deleted ${delCount} saved result${delCount === 1 ? "" : "s"}. Banks, questions, and unselected runs remain intact.`;
+      } catch (error) {
+        // Never report success or remove UI rows on failure (T25)
+        deleteModalErrorText.textContent = `Deletion failed: ${error.message}`;
+        deleteModalError.classList.remove("is-hidden");
+        deleteHistoryConfirmBtn.disabled = false;
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Backup, Safe Staged Restore & Migration Data Inspector (B15 / B17)
+  // ---------------------------------------------------------------------------
+
+  function clearRestorePreviewUi() {
+    state.pendingRestoreRaw = null;
+    state.pendingRestoreFilename = "";
+    state.pendingRestorePreview = null;
+    if (restorePreviewBox) restorePreviewBox.classList.add("is-hidden");
+    if (restoreErrorBanner) restoreErrorBanner.classList.add("is-hidden");
+    if (restoreErrorText) restoreErrorText.textContent = "";
+  }
+
+  async function loadWorkspaceDataStatus(overrideStatusText = null) {
+    if (!dataStatusNote) return;
+    if (typeof overrideStatusText !== "string" || overrideStatusText === "") {
+      dataStatusNote.textContent = "Loading workspace recovery status...";
+    }
+    try {
+      const status = await client.getDataStatus();
+      const counts = status.counts || {};
+      dataBanksCount.textContent = String(counts.banks ?? 0);
+      dataQuestionsCount.textContent = `${counts.questions ?? 0} / ${counts.questionRevisions ?? 0}`;
+      dataResultsCount.textContent = String(counts.closedResults ?? 0);
+      dataConflictsCount.textContent = String(counts.openConflicts ?? 0);
+
+      if (typeof overrideStatusText === "string" && overrideStatusText !== "") {
+        dataStatusNote.textContent = overrideStatusText;
+      } else {
+        dataStatusNote.textContent = backupSupported
+          ? `Schema v${status.schemaVersion || "1"} • Storage: ${status.storageDriver || storageLabel} • Active sessions: ${counts.activeAttempts ?? 0}.`
+          : `Static preview mode (${storageLabel}). Full versioned workspace backup/restore requires PHP Host mode.`;
+      }
+
+      // Render reconciliation conflicts read-only (B17)
+      dataConflictsList.replaceChildren();
+      const conflicts = Array.isArray(status.conflicts) ? status.conflicts : [];
+      if (conflicts.length === 0) {
+        const li = document.createElement("li");
+        li.textContent = "No reconciliation conflicts recorded.";
+        dataConflictsList.appendChild(li);
+      } else {
+        conflicts.forEach((c) => {
+          const li = document.createElement("li");
+          const title = document.createElement("strong");
+          title.textContent = `${c.conflictType} (${c.status})`;
+          const detailP = document.createElement("div");
+          detailP.className = "helper-note";
+          detailP.textContent = `${c.sourceA} [${c.sourceAKey}] vs ${c.sourceB} [${c.sourceBKey}]`;
+          li.append(title, detailP);
+          if (c.details && c.details.resolutionNote) {
+            const noteP = document.createElement("div");
+            noteP.className = "helper-note";
+            noteP.textContent = String(c.details.resolutionNote);
+            li.appendChild(noteP);
+          }
+          dataConflictsList.appendChild(li);
+        });
+      }
+
+      // Render imported legacy summaries read-only (B17)
+      dataLegacySummariesList.replaceChildren();
+      const legacy = Array.isArray(status.legacySummaries) ? status.legacySummaries : [];
+      if (legacy.length === 0) {
+        const li = document.createElement("li");
+        li.textContent = "No legacy summary-only runs imported.";
+        dataLegacySummariesList.appendChild(li);
+      } else {
+        legacy.forEach((item) => {
+          const li = document.createElement("li");
+          const title = document.createElement("strong");
+          title.textContent = `${item.mode === "exam" ? "Exam" : "Practice"} • ${item.score}/${item.total} (${item.accuracy}%) • ${item.topic}`;
+          const metaP = document.createElement("div");
+          metaP.className = "helper-note";
+          metaP.textContent = `Source: ${item.sourceName} (${item.sourceRecordKey}) • Recorded: ${formatDateLabel(item.recordedAt)}`;
+          const noteP = document.createElement("div");
+          noteP.className = "helper-note";
+          noteP.textContent = item.itemAnswersNote || "Individual item answers unknown (summary-only import).";
+          li.append(title, metaP, noteP);
+          dataLegacySummariesList.appendChild(li);
+        });
+      }
+    } catch (error) {
+      dataStatusNote.textContent = `Could not load workspace data status: ${error.message}`;
+    }
+  }
+
+  if (refreshDataStatusBtn) {
+    refreshDataStatusBtn.addEventListener("click", () => loadWorkspaceDataStatus());
+  }
+
+  if (downloadBackupBtn) {
+    downloadBackupBtn.addEventListener("click", async () => {
+      downloadBackupBtn.disabled = true;
+      dataStatusNote.textContent = "Building versioned workspace backup...";
+      try {
+        const res = await client.exportWorkspaceBackup();
+        if (res && res.ok) {
+          triggerDownload(res.filename, res.mimeType, res.content);
+          dataStatusNote.textContent = `Downloaded ${res.filename} (versioned restorable backup; credentials excluded).`;
+        }
+      } catch (error) {
+        dataStatusNote.textContent = `Backup export failed: ${error.message}`;
+      } finally {
+        downloadBackupBtn.disabled = !backupSupported;
+      }
+    });
+  }
+
+  if (restoreFileInput) {
+    restoreFileInput.addEventListener("change", () => {
+      clearRestorePreviewUi();
+    });
+  }
+
+  if (previewRestoreBtn) {
+    previewRestoreBtn.addEventListener("click", async () => {
+      clearRestorePreviewUi();
+      const file = restoreFileInput && restoreFileInput.files ? restoreFileInput.files[0] : null;
+      if (!file) {
+        restoreErrorText.textContent = "Choose a backup file first before previewing.";
+        restoreErrorBanner.classList.remove("is-hidden");
+        return;
+      }
+
+      previewRestoreBtn.disabled = true;
+      dataStatusNote.textContent = `Validating ${file.name} without modifying active workspace...`;
+      try {
+        const rawContent = await file.text();
+        const res = await client.previewBackupRestore({ rawContent, filename: file.name });
+        if (!res || !res.ok || !res.preview) {
+          restoreErrorText.textContent =
+            (res && res.error) || "Backup validation failed. Active workspace was not modified.";
+          restoreErrorBanner.classList.remove("is-hidden");
+          dataStatusNote.textContent = "Backup rejected — active workspace remains untouched.";
+          return;
+        }
+
+        const p = res.preview;
+        const c = p.counts || {};
+        state.pendingRestoreRaw = rawContent;
+        state.pendingRestoreFilename = file.name;
+        state.pendingRestorePreview = p;
+
+        restorePreviewMeta.textContent =
+          `Format: ${p.formatType} (schema v${p.schemaVersion}) • Exported: ${formatDateLabel(p.exportedAt)} • Checksum: ${String(p.integritySha256 || "").slice(0, 12)}… • Credentials excluded: Yes`;
+        restorePreviewCounts.textContent =
+          `Contents: ${c.banks ?? 0} bank(s), ${c.questions ?? 0} question(s) (${c.questionRevisions ?? 0} revision(s)), ${c.activeAttempts ?? 0} active session(s), ${c.closedResults ?? 0} saved result(s), ${c.reconciliationConflicts ?? 0} conflict record(s), ${c.legacySummaries ?? 0} legacy summary record(s).`;
+
+        restorePreviewBox.classList.remove("is-hidden");
+        restoreConfirmBtn.disabled = !backupSupported;
+        restoreCancelBtn.focus();
+        dataStatusNote.textContent = "Backup validated. Review contents below and confirm or cancel.";
+      } catch (error) {
+        restoreErrorText.textContent = `Could not inspect backup file: ${error.message}`;
+        restoreErrorBanner.classList.remove("is-hidden");
+      } finally {
+        previewRestoreBtn.disabled = false;
+      }
+    });
+  }
+
+  if (restoreCancelBtn) {
+    restoreCancelBtn.addEventListener("click", () => {
+      clearRestorePreviewUi();
+      dataStatusNote.textContent = "Restore cancelled. Active workspace was not modified.";
+    });
+  }
+
+  if (restoreConfirmBtn) {
+    restoreConfirmBtn.addEventListener("click", async () => {
+      if (!state.pendingRestoreRaw) return;
+      restoreConfirmBtn.disabled = true;
+      restoreErrorBanner.classList.add("is-hidden");
+      dataStatusNote.textContent = "Staging and verifying workspace restore...";
+      try {
+        const res = await client.restoreWorkspaceBackup({
+          rawContent: state.pendingRestoreRaw,
+          filename: state.pendingRestoreFilename
+        });
+        if (!res || !res.ok || !res.restored) {
+          restoreErrorText.textContent =
+            (res && res.error) || "Workspace restore failed. Active workspace was preserved.";
+          restoreErrorBanner.classList.remove("is-hidden");
+          restoreConfirmBtn.disabled = false;
+          dataStatusNote.textContent = "Restore aborted — active workspace remains untouched.";
+          return;
+        }
+
+        clearRestorePreviewUi();
+        if (restoreFileInput) restoreFileInput.value = "";
+        const restoreSuccessMsg = res.preRestoreBackupCreated
+          ? "Workspace restored and verified. A safety snapshot of the previous workspace was saved."
+          : "Workspace restored and verified successfully.";
+        dataStatusNote.textContent = restoreSuccessMsg;
+
+        await loadPreferences();
+        await loadLibraryBanks();
+        await refreshEligibilityCount();
+        await checkForActiveAttempt();
+        await loadWorkspaceDataStatus(restoreSuccessMsg);
+      } catch (error) {
+        restoreErrorText.textContent = `Restore failed: ${error.message}`;
+        restoreErrorBanner.classList.remove("is-hidden");
+        restoreConfirmBtn.disabled = false;
+      }
+    });
+  }
 
   exportJsonBtn.addEventListener("click", () => runSummaryExport("json", readHistoryFiltersFromUi()));
   exportCsvBtn.addEventListener("click", () => runSummaryExport("csv", readHistoryFiltersFromUi()));
@@ -2700,6 +3130,11 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!retryModal.classList.contains("is-hidden")) {
         event.preventDefault();
         closeRetryModal();
+        return;
+      }
+      if (deleteHistoryModal && !deleteHistoryModal.classList.contains("is-hidden")) {
+        event.preventDefault();
+        closeDeleteHistoryModal();
         return;
       }
     }

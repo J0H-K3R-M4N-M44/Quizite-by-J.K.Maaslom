@@ -136,6 +136,7 @@
 
     let cachedBank = null;
     let activeRun = null;
+    let attemptSeq = 0;
     const receipts = new Map();
 
     function readJson(key, fallback) {
@@ -840,7 +841,8 @@
             ? new Date(nowDate.getTime() + examTotalSeconds * 1000).toISOString()
             : null;
 
-        const attemptId = `static-${nowDate.getTime()}-${Math.floor(rng() * 1e6)}`;
+        attemptSeq += 1;
+        const attemptId = `static-${nowDate.getTime()}-${attemptSeq}-${Math.floor(rng() * 1e6)}`;
         const itemsByItemId = new Map();
         const itemsByLegacyId = new Map();
         const items = selected.map((q, ordinal) => {
@@ -1230,6 +1232,137 @@
           filename: `quizite-summary-only-${slug}.json`,
           content: JSON.stringify(payload, null, 2)
         };
+      },
+
+      async previewDeleteHistory(payload = {}) {
+        const allDesc = readRunsAscending().slice().reverse();
+        const scope = ["selected", "filtered", "all"].includes(String(payload.scope || "").toLowerCase())
+          ? String(payload.scope).toLowerCase()
+          : "selected";
+
+        let matched = [];
+        let scopeLabel = "";
+        if (scope === "selected") {
+          const wanted = new Set(Array.isArray(payload.attemptIds) ? payload.attemptIds.map(String) : []);
+          matched = allDesc.filter((r) => r.attemptId && wanted.has(String(r.attemptId)));
+          scopeLabel =
+            matched.length === 1 ? "1 selected saved result" : `${matched.length} selected saved results`;
+        } else if (scope === "filtered") {
+          matched = filterStoredRuns(allDesc, payload.filters || {});
+          scopeLabel = "Filtered history view";
+        } else {
+          matched = allDesc;
+          scopeLabel = "All saved run history";
+        }
+
+        return {
+          ok: true,
+          scope,
+          scopeLabel,
+          affectedCount: matched.length,
+          affectedAttemptCount: matched.length,
+          affectedLegacyCount: 0,
+          affectedAttemptIds: matched.map((r) => String(r.attemptId || "")).filter(Boolean),
+          affectedLegacySummaryIds: [],
+          affectedRuns: matched.map((r) => ({
+            attemptId: String(r.attemptId || ""),
+            resultId: String(r.resultId || ""),
+            bankId: String(r.bankId || "sp301"),
+            bankTitle: String(r.bankTitle || "SP 301"),
+            mode: String(r.mode || "practice"),
+            score: Number(r.score || 0),
+            total: Number(r.total || 0),
+            accuracy: Number(r.accuracy || 0),
+            recordedAt: String(r.recordedAt || "")
+          })),
+          totalSavedCount: allDesc.length,
+          remainingCount: Math.max(0, allDesc.length - matched.length),
+          preservedGuarantee:
+            "Question banks, active sessions, and all unselected history runs will be preserved."
+        };
+      },
+
+      async deleteHistory(payload = {}) {
+        const preview = await engineApi.previewDeleteHistory(payload);
+        if (preview.affectedCount === 0) {
+          return {
+            ok: false,
+            code: "NOTHING_SELECTED",
+            error: "No saved results matched the selected deletion scope."
+          };
+        }
+        const removeSet = new Set(preview.affectedAttemptIds);
+        const existingAsc = readRunsAscending();
+        const keptAsc =
+          preview.scope === "all"
+            ? []
+            : existingAsc.filter((r) => !r.attemptId || !removeSet.has(String(r.attemptId)));
+
+        if (!writeJson(STORAGE_KEYS.runs, keptAsc)) {
+          throw new Error("Unable to delete selected history from browser storage.");
+        }
+
+        const returnFilters = payload.returnFilters || {};
+        const visibleDesc = filterStoredRuns(keptAsc.slice().reverse(), returnFilters);
+        return {
+          ok: true,
+          scope: preview.scope,
+          deletedCount: existingAsc.length - keptAsc.length,
+          deletedAttemptIds: preview.affectedAttemptIds,
+          deletedLegacyIds: [],
+          remainingCount: keptAsc.length,
+          runs: visibleDesc
+        };
+      },
+
+      async getDataStatus() {
+        const bank = await loadQuestionBank();
+        const runs = readRunsAscending();
+        return {
+          ok: true,
+          schemaVersion: "1",
+          storageDriver: "localStorage (static preview)",
+          counts: {
+            banks: 1,
+            questions: bank.length,
+            questionRevisions: bank.length,
+            activeAttempts: activeRun && activeRun.status === "active" ? 1 : 0,
+            closedResults: runs.length,
+            reconciliationConflicts: 0,
+            openConflicts: 0,
+            legacySummaries: 0
+          },
+          conflicts: [],
+          legacySummaries: []
+        };
+      },
+
+      async exportWorkspaceBackup() {
+        throw new Error(
+          "Versioned SQLite workspace backups are available in PHP Host mode. Static preview supports summary exports and scoped browser history deletion."
+        );
+      },
+
+      async previewBackupRestore(payload = {}) {
+        const raw = typeof payload.rawContent === "string" ? payload.rawContent.trim() : "";
+        if (raw.startsWith("exportType,restorableBackup") || raw.includes('"restorableBackup": false') || raw.includes('"exportType": "quizite-summary"')) {
+          return {
+            ok: false,
+            code: "SUMMARY_EXPORT_NOT_RESTORABLE",
+            error:
+              "This file is a labeled summary-only export, not a restorable workspace backup. Full backup/restore also requires PHP Host mode."
+          };
+        }
+        return {
+          ok: false,
+          code: "BACKUP_UNSUPPORTED_STATIC",
+          error:
+            "Workspace backup restore requires PHP Host mode with SQLite storage. Active browser preview data was not modified."
+        };
+      },
+
+      async restoreWorkspaceBackup(payload = {}) {
+        return engineApi.previewBackupRestore(payload);
       },
 
       async clearPastRuns() {

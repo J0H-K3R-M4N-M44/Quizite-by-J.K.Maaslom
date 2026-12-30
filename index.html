@@ -23,6 +23,7 @@
         <button type="button" class="nav-item" data-nav="stage">🎯 Active Stage</button>
         <button type="button" class="nav-item" data-nav="summary">📊 Summary</button>
         <button type="button" class="nav-item" data-nav="history">📜 Past Runs</button>
+        <button type="button" class="nav-item" data-nav="data">💾 Backup &amp; Data</button>
       </nav>
 
       <div class="sidebar-section">
@@ -535,6 +536,20 @@
 
               <p class="helper-note" id="history-status-note">Loading storage status...</p>
               <p class="helper-note">Summary exports (JSON &amp; CSV) are labeled summary-only reports and cannot be used as restorable workspace backups.</p>
+
+              <!-- Scoped History Deletion Toolbar (B16 / S21 / T25) -->
+              <div class="history-selection-bar" id="history-selection-bar" aria-label="Scoped history deletion controls">
+                <div class="history-selection-group">
+                  <span class="stat-pill" id="history-selected-count" aria-live="polite">0 selected</span>
+                  <button type="button" class="btn btn-ghost btn-sm" id="history-select-visible-btn">Select Visible</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="history-clear-selection-btn">Clear Selection</button>
+                </div>
+                <div class="history-selection-group">
+                  <button type="button" class="btn btn-danger btn-sm" id="delete-selected-history-btn" disabled>Delete Selected...</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="delete-filtered-history-btn">Delete Filtered...</button>
+                </div>
+              </div>
+
               <div class="history-list" id="history-list">
                 <p class="helper-note">No runs recorded yet.</p>
               </div>
@@ -583,6 +598,113 @@
               <div class="missed-section">
                 <h4>Pinned Question Breakdown (Original Revisions Preserved)</h4>
                 <ul class="missed-list" id="detail-items-list"></ul>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 6: BACKUP, RESTORE & MIGRATION DATA (B15 / B17) -->
+        <section class="view-panel is-hidden" id="data-view" aria-labelledby="data-heading">
+          <div class="summary-card">
+            <div class="history-top">
+              <div>
+                <span class="eyebrow">Workspace Recovery &amp; Integrity</span>
+                <h2 id="data-heading" tabindex="-1">Backup, Restore &amp; Data Integrity</h2>
+              </div>
+              <div class="history-actions">
+                <button type="button" class="btn btn-ghost btn-sm" id="refresh-data-status-btn">Refresh Status</button>
+              </div>
+            </div>
+
+            <p class="helper-note" id="data-status-note" role="status" aria-live="polite">Loading workspace data status...</p>
+
+            <div class="summary-metrics detail-metrics">
+              <div class="metric-box">
+                <span class="metric-value" id="data-banks-count">0</span>
+                <span class="metric-label">Banks</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-value" id="data-questions-count">0</span>
+                <span class="metric-label">Questions / Revisions</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-value" id="data-results-count">0</span>
+                <span class="metric-label">Saved Results</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-value" id="data-conflicts-count">0</span>
+                <span class="metric-label">Open Conflicts</span>
+              </div>
+            </div>
+
+            <div class="data-grid">
+              <!-- Versioned Workspace Backup (B15 / S19 / T22) -->
+              <div class="data-card">
+                <h3>1. Create Versioned Workspace Backup</h3>
+                <p class="helper-note">
+                  Exports a schema-versioned JSON workspace backup containing all banks, questions, immutable revisions, choices, preferences, active work, saved results, and provenance records. Credentials, session cookies, and host paths are strictly excluded.
+                </p>
+                <p class="helper-note">
+                  <strong>Note:</strong> Summary exports (CSV/JSON from Past Runs) are read-only reports and cannot be restored as workspace backups.
+                </p>
+                <div class="editor-actions">
+                  <button type="button" class="btn btn-primary btn-sm" id="download-backup-btn">Download Versioned Backup (JSON)</button>
+                </div>
+              </div>
+
+              <!-- Safe Staged Restore (B15 / S19 / T22 / T23) -->
+              <div class="data-card">
+                <h3>2. Validate &amp; Restore Workspace Backup</h3>
+                <p class="helper-note">
+                  Choose a versioned Quizite backup file to inspect its schema version, checksum, and item counts before replacing active data. Damaged files, unsupported versions, and summary-only CSV/JSON exports are rejected without modifying your workspace.
+                </p>
+                <label class="field-group" for="restore-file-input">
+                  <span>Backup File (.json — summary .csv/.json files are rejected)</span>
+                  <input type="file" id="restore-file-input" class="file-input-control" accept=".json,.csv,application/json,text/csv" />
+                </label>
+                <div class="editor-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="preview-restore-btn">Preview Backup File</button>
+                </div>
+
+                <div class="inline-alert is-danger is-hidden" id="restore-error-banner" role="alert">
+                  <p id="restore-error-text"></p>
+                </div>
+
+                <div class="restore-preview-box is-hidden" id="restore-preview-box" role="region" aria-label="Restore preview">
+                  <h4>Validated Backup Preview</h4>
+                  <p class="helper-note" id="restore-preview-meta"></p>
+                  <p class="helper-note" id="restore-preview-counts"></p>
+                  <p class="helper-note">
+                    A safety snapshot of your current workspace will be saved automatically before switching. Click Cancel to leave your current workspace untouched.
+                  </p>
+                  <div class="editor-actions">
+                    <button type="button" class="btn btn-secondary btn-sm" id="restore-cancel-btn">Cancel</button>
+                    <button type="button" class="btn btn-danger btn-sm" id="restore-confirm-btn">Confirm &amp; Restore Workspace</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Read-Only Reconciliation Conflicts & Legacy Summaries Inspector (B17 / T26) -->
+            <div class="data-inspection-grid">
+              <div class="data-card">
+                <h3>Reconciliation Conflicts (Provenance Review)</h3>
+                <p class="helper-note">
+                  Overlapping legacy IDs, rationale drift, or conflicting answer keys are preserved here for review rather than silently overwriting canonical items.
+                </p>
+                <ul class="data-list" id="data-conflicts-list">
+                  <li>No reconciliation conflicts recorded.</li>
+                </ul>
+              </div>
+
+              <div class="data-card">
+                <h3>Imported Legacy Summaries</h3>
+                <p class="helper-note">
+                  Summary-only legacy run totals preserved without fabricating unknown item-level answers.
+                </p>
+                <ul class="data-list" id="data-legacy-summaries-list">
+                  <li>No legacy summary-only runs imported.</li>
+                </ul>
               </div>
             </div>
           </div>
@@ -657,6 +779,23 @@
         <button type="button" class="btn btn-ghost" id="retry-cancel-btn">Cancel</button>
         <button type="button" class="btn btn-secondary is-hidden" id="retry-open-library-btn">Open Library</button>
         <button type="button" class="btn btn-primary" id="retry-confirm-btn">Start Missed-Item Retry</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Scoped History Deletion Confirmation Modal (B16 / S21 / T25 — focuses safe Cancel button) -->
+  <div class="modal-backdrop is-hidden" id="delete-history-modal" role="dialog" aria-modal="true" aria-labelledby="delete-history-modal-title">
+    <div class="modal-card">
+      <h3 id="delete-history-modal-title">Confirm History Deletion</h3>
+      <p id="delete-modal-summary"></p>
+      <p class="helper-note" id="delete-modal-guarantee"></p>
+      <ul class="retry-notice-list" id="delete-modal-list"></ul>
+      <div class="inline-alert is-danger is-hidden" id="delete-modal-error" role="alert">
+        <p id="delete-modal-error-text"></p>
+      </div>
+      <div class="editor-actions">
+        <button type="button" class="btn btn-secondary" id="delete-history-cancel-btn">Cancel</button>
+        <button type="button" class="btn btn-danger" id="delete-history-confirm-btn">Delete Permanently</button>
       </div>
     </div>
   </div>

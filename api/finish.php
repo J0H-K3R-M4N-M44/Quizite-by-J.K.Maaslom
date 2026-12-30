@@ -125,8 +125,33 @@ if ($method !== 'POST') {
 }
 
 $input = read_json_body();
+$action = strtolower(trim((string) ($input['action'] ?? '')));
 
-if (($input['action'] ?? '') === 'clear') {
+if ($action === 'delete_preview') {
+    $preview = quizite_preview_history_deletion($pdo, $input);
+    send_json($preview);
+}
+
+if ($action === 'delete_selected') {
+    $deleted = quizite_delete_scoped_history($pdo, $input);
+    if (empty($deleted['ok'])) {
+        $status = (int) ($deleted['httpStatus'] ?? 500);
+        unset($deleted['httpStatus']);
+        send_json($deleted, $status);
+    }
+    $returnFilters = isset($input['returnFilters']) && is_array($input['returnFilters'])
+        ? [
+            'bankId'   => isset($input['returnFilters']['bankId']) ? trim((string) $input['returnFilters']['bankId']) : 'all',
+            'mode'     => isset($input['returnFilters']['mode']) ? strtolower(trim((string) $input['returnFilters']['mode'])) : 'all',
+            'dateFrom' => quizite_normalize_date_filter(isset($input['returnFilters']['dateFrom']) ? (string) $input['returnFilters']['dateFrom'] : null),
+            'dateTo'   => quizite_normalize_date_filter(isset($input['returnFilters']['dateTo']) ? (string) $input['returnFilters']['dateTo'] : null),
+        ]
+        : [];
+    $deleted['runs'] = quizite_load_combined_runs($pdo, $returnFilters, false);
+    send_json($deleted);
+}
+
+if ($action === 'clear') {
     $v1Cleared = quizite_clear_v1_results($pdo);
     $legacyCleared = clear_past_runs_with_fallback();
     if (!$v1Cleared && !$legacyCleared) {
