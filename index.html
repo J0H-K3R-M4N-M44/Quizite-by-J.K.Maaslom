@@ -477,31 +477,113 @@
             </div>
 
             <div class="summary-actions">
-              <button type="button" class="btn btn-primary" id="replay-btn">Play Again</button>
+              <button type="button" class="btn btn-primary is-hidden" id="summary-retry-btn">Retry Missed Items</button>
+              <button type="button" class="btn btn-secondary" id="replay-btn">Play Again</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="summary-export-json-btn">Export Summary JSON</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="summary-export-csv-btn">Export Summary CSV</button>
               <button type="button" class="btn btn-secondary" id="view-history-btn">View Past Runs</button>
               <button type="button" class="btn btn-ghost" id="back-hero-btn">Back to Setup</button>
             </div>
           </div>
         </section>
 
-        <!-- VIEW 5: PAST RUNS HISTORY -->
+        <!-- VIEW 5: PAST RUNS HISTORY & PINNED RESULT DETAIL (B13 / B14) -->
         <section class="view-panel is-hidden" id="history-view" aria-labelledby="history-heading">
           <div class="summary-card">
-            <div class="history-top">
-              <div>
-                <span class="eyebrow">Saved Attempts</span>
-                <h2 id="history-heading" tabindex="-1">Past Runs History</h2>
+            <div id="history-list-panel">
+              <div class="history-top">
+                <div>
+                  <span class="eyebrow">Saved Attempts</span>
+                  <h2 id="history-heading" tabindex="-1">Past Runs History</h2>
+                </div>
+                <div class="history-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="export-json-btn">Export Summary JSON</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="export-csv-btn">Export Summary CSV</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="refresh-history-btn">Refresh</button>
+                  <button type="button" class="btn btn-danger btn-sm" id="clear-history-btn">Clear History</button>
+                </div>
               </div>
-              <div class="history-actions">
-                <button type="button" class="btn btn-secondary btn-sm" id="export-json-btn">Export Summary JSON</button>
-                <button type="button" class="btn btn-secondary btn-sm" id="export-csv-btn">Export Summary CSV</button>
-                <button type="button" class="btn btn-ghost btn-sm" id="refresh-history-btn">Refresh</button>
-                <button type="button" class="btn btn-danger btn-sm" id="clear-history-btn">Clear History</button>
+
+              <!-- History Filter Bar (B13 / S17 / T20 — preserved across detail view return) -->
+              <div class="history-filter-bar" id="history-filter-bar" aria-label="Filter past runs">
+                <label class="field-group" for="history-bank-filter">
+                  <span>Bank</span>
+                  <select id="history-bank-filter">
+                    <option value="all">All Banks</option>
+                  </select>
+                </label>
+                <label class="field-group" for="history-mode-filter">
+                  <span>Mode</span>
+                  <select id="history-mode-filter">
+                    <option value="all">All Modes</option>
+                    <option value="practice">Practice</option>
+                    <option value="exam">Exam Simulation</option>
+                  </select>
+                </label>
+                <label class="field-group" for="history-date-from">
+                  <span>From Date (UTC)</span>
+                  <input type="date" id="history-date-from" class="text-input" />
+                </label>
+                <label class="field-group" for="history-date-to">
+                  <span>To Date (UTC)</span>
+                  <input type="date" id="history-date-to" class="text-input" />
+                </label>
+                <div class="history-filter-actions">
+                  <button type="button" class="btn btn-ghost btn-sm" id="history-reset-filters-btn">Reset Filters</button>
+                </div>
+              </div>
+
+              <p class="helper-note" id="history-status-note">Loading storage status...</p>
+              <p class="helper-note">Summary exports (JSON &amp; CSV) are labeled summary-only reports and cannot be used as restorable workspace backups.</p>
+              <div class="history-list" id="history-list">
+                <p class="helper-note">No runs recorded yet.</p>
               </div>
             </div>
-            <p class="helper-note" id="history-status-note">Loading storage status...</p>
-            <div class="history-list" id="history-list">
-              <p class="helper-note">No runs recorded yet.</p>
+
+            <!-- Pinned Result Detail Panel (B13 / S17 / T20) -->
+            <div class="is-hidden" id="history-detail-panel" aria-labelledby="detail-result-heading">
+              <div class="detail-header">
+                <button type="button" class="btn btn-ghost btn-sm" id="back-to-history-list-btn">← Back to History List</button>
+                <div class="detail-title-group">
+                  <h3 id="detail-result-heading" tabindex="-1">Attempt Result Detail</h3>
+                  <span class="helper-note" id="detail-result-meta"></span>
+                </div>
+                <div class="history-actions">
+                  <button type="button" class="btn btn-primary btn-sm is-hidden" id="detail-retry-btn">Retry Missed Items</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="detail-export-json-btn">Export Summary JSON</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="detail-export-csv-btn">Export Summary CSV</button>
+                </div>
+              </div>
+
+              <p class="helper-note">Summary exports (JSON &amp; CSV) are labeled summary-only reports and cannot be used as restorable workspace backups.</p>
+
+              <div class="summary-metrics detail-metrics">
+                <div class="metric-box">
+                  <span class="metric-value" id="detail-score">0 / 0</span>
+                  <span class="metric-label">Score</span>
+                </div>
+                <div class="metric-box">
+                  <span class="metric-value" id="detail-accuracy">0%</span>
+                  <span class="metric-label">Accuracy</span>
+                </div>
+                <div class="metric-box">
+                  <span class="metric-value" id="detail-breakdown">0C · 0W · 0B</span>
+                  <span class="metric-label">Correct · Wrong · Blank</span>
+                </div>
+                <div class="metric-box">
+                  <span class="metric-value" id="detail-time">00:00</span>
+                  <span class="metric-label">Time</span>
+                </div>
+              </div>
+
+              <div class="inline-alert is-hidden" id="detail-retries-banner" role="region" aria-label="Linked retries">
+                <p id="detail-retries-text"></p>
+              </div>
+
+              <div class="missed-section">
+                <h4>Pinned Question Breakdown (Original Revisions Preserved)</h4>
+                <ul class="missed-list" id="detail-items-list"></ul>
+              </div>
             </div>
           </div>
         </section>
@@ -549,6 +631,32 @@
       <div class="editor-actions">
         <button type="button" class="btn btn-secondary" id="abandon-cancel-btn">Keep Active Session</button>
         <button type="button" class="btn btn-danger" id="abandon-confirm-btn">Discard &amp; Start Over</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Missed-Item Retry Preview Modal (B13 / S18 / T21 / D05) -->
+  <div class="modal-backdrop is-hidden" id="retry-modal" role="dialog" aria-modal="true" aria-labelledby="retry-modal-title">
+    <div class="modal-card">
+      <h3 id="retry-modal-title">Retry Missed Items</h3>
+      <p id="retry-modal-summary"></p>
+      <div class="inline-alert is-warning is-hidden" id="retry-modal-exclusions" role="status">
+        <div>
+          <strong>Excluded items</strong>
+          <ul class="retry-notice-list" id="retry-exclusion-list"></ul>
+        </div>
+      </div>
+      <div class="inline-alert is-hidden" id="retry-modal-edits" role="status">
+        <div>
+          <strong>Edited questions since original attempt (D05 policy)</strong>
+          <p class="helper-note" id="retry-policy-note"></p>
+          <ul class="retry-notice-list" id="retry-edited-list"></ul>
+        </div>
+      </div>
+      <div class="editor-actions">
+        <button type="button" class="btn btn-ghost" id="retry-cancel-btn">Cancel</button>
+        <button type="button" class="btn btn-secondary is-hidden" id="retry-open-library-btn">Open Library</button>
+        <button type="button" class="btn btn-primary" id="retry-confirm-btn">Start Missed-Item Retry</button>
       </div>
     </div>
   </div>

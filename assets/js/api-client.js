@@ -189,8 +189,38 @@
       finishRun(payload) {
         return requestJson(ep.finish, postOptions(payload));
       },
-      getPastRuns() {
-        return requestJson(ep.finish, { method: "GET", headers: { Accept: "application/json" } });
+      getPastRuns(filters) {
+        return requestJson(ep.finish + buildQuery(filters), { method: "GET", headers: { Accept: "application/json" } });
+      },
+      getRunDetail(attemptId) {
+        return requestJson(ep.finish + buildQuery({ attemptId }), { method: "GET", headers: { Accept: "application/json" } });
+      },
+      previewRetry(params) {
+        return requestJson(
+          ep.start + buildQuery(Object.assign({}, params, { retryPreview: 1 })),
+          { method: "GET", headers: { Accept: "application/json" } }
+        );
+      },
+      async exportSummary(opts) {
+        const format = opts && opts.format === "csv" ? "csv" : "json";
+        const queryParams = Object.assign({}, (opts && opts.params) || {}, { export: format });
+        const url = ep.finish + buildQuery(queryParams);
+        const response = await fetch(url, {
+          method: "GET",
+          headers: { Accept: format === "csv" ? "text/csv" : "application/json" }
+        });
+        if (!response.ok) {
+          throw new Error(`Summary export failed (${response.status})`);
+        }
+        const content = await response.text();
+        const slug = queryParams.attemptId ? String(queryParams.attemptId).replace(/[^a-zA-Z0-9_-]/g, "") : "history";
+        return {
+          ok: true,
+          format,
+          mimeType: format === "csv" ? "text/csv;charset=utf-8" : "application/json;charset=utf-8",
+          filename: `quizite-summary-only-${slug || "runs"}.${format}`,
+          content
+        };
       },
       clearPastRuns() {
         return requestJson(ep.finish, postOptions({ action: "clear" }));
@@ -262,8 +292,17 @@
       finishRun(payload) {
         return invoke("finishRun", payload);
       },
-      getPastRuns() {
-        return invoke("getPastRuns");
+      getPastRuns(filters) {
+        return invoke("getPastRuns", filters);
+      },
+      getRunDetail(attemptId) {
+        return invoke("getRunDetail", attemptId);
+      },
+      previewRetry(params) {
+        return invoke("previewRetry", params);
+      },
+      exportSummary(opts) {
+        return invoke("exportSummary", opts);
       },
       clearPastRuns() {
         return invoke("clearPastRuns");

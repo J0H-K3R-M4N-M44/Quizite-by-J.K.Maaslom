@@ -433,6 +433,7 @@
       let wrongCount = 0;
       let blankCount = 0;
       let missed = [];
+      let itemBreakdown = [];
       let total = 0;
 
       if (activeRun) {
@@ -443,32 +444,35 @@
             q.type === "mcq"
               ? (it.displayChoices.find((c) => c.isCorrect) || { text: "" }).text
               : q.answer;
+          let status = "blank";
+          let userAnswer = "(Blank)";
           if (!it.response) {
             blankCount += 1;
-            missed.push({
-              questionId: q.id,
-              questionUid: q.questionUid,
-              prompt: q.prompt,
-              isFlagged: Boolean(it.isFlagged),
-              status: "blank",
-              userAnswer: "(Blank)",
-              correctAnswer: correctText,
-              rationale: q.rationale
-            });
           } else if (it.response.isCorrect) {
             correctCount += 1;
+            status = "correct";
+            userAnswer = it.response.userAnswer;
           } else {
             wrongCount += 1;
-            missed.push({
-              questionId: q.id,
-              questionUid: q.questionUid,
-              prompt: q.prompt,
-              isFlagged: Boolean(it.isFlagged),
-              status: "wrong",
-              userAnswer: it.response.userAnswer,
-              correctAnswer: correctText,
-              rationale: q.rationale
-            });
+            status = "wrong";
+            userAnswer = it.response.userAnswer;
+          }
+          const detail = {
+            questionId: q.id,
+            questionUid: q.questionUid,
+            revisionId: q.revisionId,
+            revisionNumber: q.revisionNumber || 1,
+            topic: q.topic,
+            prompt: q.prompt,
+            isFlagged: Boolean(it.isFlagged),
+            status,
+            userAnswer,
+            correctAnswer: correctText,
+            rationale: q.rationale
+          };
+          itemBreakdown.push(detail);
+          if (status !== "correct") {
+            missed.push(detail);
           }
         });
         activeRun.status = "closed";
@@ -491,12 +495,18 @@
         secondsElapsed = activeRun.examTotalSeconds;
       }
 
+      const sourceAttemptId = activeRun && activeRun.sourceAttemptId ? activeRun.sourceAttemptId : null;
+      const topicVal = activeRun ? activeRun.topic : String(payload.topic || "all");
+
       const record = {
         resultId: `res-${attemptId}`,
         attemptId,
         bankId: activeRun ? activeRun.bankId : "sp301",
+        bankTitle: "SP 301: Social & Professional Issues",
         mode: activeRun ? activeRun.mode : payload.mode === "exam" ? "exam" : "practice",
-        topic: activeRun ? activeRun.topic : String(payload.topic || "all"),
+        topic: topicVal,
+        isRetry: Boolean(sourceAttemptId || topicVal === "missed"),
+        sourceAttemptId,
         score: correctCount,
         total,
         correctCount,
@@ -507,6 +517,7 @@
         secondsElapsed,
         closeReason,
         missed,
+        items: itemBreakdown,
         recordedAt: closedAtIso
       };
 
@@ -527,6 +538,98 @@
         replayed: false,
         run: record,
         runs: runs.slice().reverse()
+      };
+    }
+
+    function filterStoredRuns(runs, filters = {}) {
+      const bankId = filters && filters.bankId ? String(filters.bankId).trim() : "all";
+      const mode = filters && filters.mode ? String(filters.mode).trim().toLowerCase() : "all";
+      const dateFrom = filters && /^\d{4}-\d{2}-\d{2}$/.test(String(filters.dateFrom || "").trim())
+        ? String(filters.dateFrom).trim()
+        : "";
+      const dateTo = filters && /^\d{4}-\d{2}-\d{2}$/.test(String(filters.dateTo || "").trim())
+        ? String(filters.dateTo).trim()
+        : "";
+
+      return runs.filter((run) => {
+        if (bankId && bankId !== "all" && (run.bankId || "sp301") !== bankId) return false;
+        if ((mode === "practice" || mode === "exam") && (run.mode || "practice") !== mode) return false;
+        const rec = String(run.recordedAt || "");
+        if (dateFrom && rec && rec < `${dateFrom}T00:00:00.000Z`) return false;
+        if (dateTo && rec && rec > `${dateTo}T23:59:59.999Z`) return false;
+        return true;
+      });
+    }
+
+    function escapeCsvCell(value, neutralizeFormula = false) {
+      let safe = String(value ?? "");
+      if (neutralizeFormula && safe !== "" && ["=", "+", "-", "@"].includes(safe[0])) {
+        safe = `'${safe}`;
+      }
+      return `"${safe.replace(/"/g, '""')}"`;
+    }
+
+    async function buildStaticRetryPlan(sourceAttemptId = null, filters = {}) {
+      const bank = await loadQuestionBank();
+      const byUid = new Map(bank.map((q) => [q.questionUid, q]));
+      const byId = new Map(bank.map((q) => [q.id, q]));
+      const runs = readRunsAscending().slice().reverse();
+
+      const uniqueMissed = new Map();
+      if (sourceAttemptId) {
+        const src = runs.find((r) => r.attemptId === sourceAttemptId);
+        if (!src) {
+          return { ok: false, error: "Source result not found for retry." };
+        }
+        (Array.isArray(src.missed) ? src.missed : []).forEach((m) => {
+          const key = m.questionUid || `id:${m.questionId}`;
+          if (!uniqueMissed.has(key)) uniqueMissed.set(key, m);
+        });
+      } else {
+        filterStoredRuns(runs, filters).forEach((run) => {
+          (Array.isArray(run.missed) ? run.missed : []).forEach((m) => {
+            const key = m.questionUid || `id:${m.questionId}`;
+            if (!uniqueMissed.has(key)) uniqueMissed.set(key, m);
+          });
+        });
+      }
+
+      const eligibleQuestions = [];
+      const excludedItems = [];
+      const seenUids = new Set();
+
+      uniqueMissed.forEach((m) => {
+        const q = (m.questionUid && byUid.get(m.questionUid)) || (m.questionId && byId.get(Number(m.questionId))) || null;
+        if (!q) {
+          excludedItems.push({
+            questionUid: m.questionUid || "",
+            prompt: m.prompt || "(Untitled question)",
+            reason: "removed",
+            reasonLabel: "Question is no longer in the static bank"
+          });
+          return;
+        }
+        if (seenUids.has(q.questionUid)) return;
+        seenUids.add(q.questionUid);
+        eligibleQuestions.push(q);
+      });
+
+      return {
+        ok: true,
+        sourceAttemptId: sourceAttemptId || null,
+        sourceBankId: "sp301",
+        sourceMissedCount: uniqueMissed.size,
+        eligibleCount: eligibleQuestions.length,
+        excludedCount: excludedItems.length,
+        excludedItems,
+        editedCount: 0,
+        editedItems: [],
+        suggestLibrary: eligibleQuestions.length === 0 && excludedItems.length > 0,
+        revisionPolicy: "current_published_with_preview",
+        revisionPolicyDescription:
+          "History keeps original pinned revisions; missed-item retries use current published revisions and disclose edited items upfront (D05).",
+        eligibleQuestionUids: eligibleQuestions.map((q) => q.questionUid),
+        eligibleQuestions
       };
     }
 
@@ -617,6 +720,15 @@
         return { ok: true, eligibleCount: filterBank(bank, filters).length };
       },
 
+      async previewRetry(params = {}) {
+        const srcId = params && params.sourceAttemptId ? String(params.sourceAttemptId).trim() : null;
+        const plan = await buildStaticRetryPlan(srcId, params || {});
+        if (!plan.ok) return plan;
+        const safePlan = Object.assign({}, plan);
+        delete safePlan.eligibleQuestions;
+        return safePlan;
+      },
+
       async getActiveAttempt() {
         const run = await hydrateStoredActiveRun();
         const nowDate = nowFn();
@@ -665,13 +777,23 @@
 
       async startRun(payload = {}) {
         const quickReview = Boolean(payload.quickReview);
+        const sourceAttemptId = payload.sourceAttemptId ? String(payload.sourceAttemptId).trim() : "";
         let mode = quickReview ? "practice" : payload.mode === "exam" ? "exam" : "practice";
-        const topic = typeof payload.topic === "string" && payload.topic !== "" ? payload.topic : "all";
+        let topic = typeof payload.topic === "string" && payload.topic !== "" ? payload.topic : "all";
         const type = typeof payload.type === "string" && payload.type !== "" ? payload.type : "all";
-        if (topic === "missed") mode = "practice";
+        const isRetry = Boolean(sourceAttemptId || topic === "missed");
 
-        const all = await loadQuestionBank();
-        const eligible = filterBank(all, { topic, type });
+        let eligible;
+        if (isRetry) {
+          mode = "practice";
+          if (sourceAttemptId) topic = "missed";
+          const plan = await buildStaticRetryPlan(sourceAttemptId || null, { bankId: "sp301" });
+          if (!plan.ok) return plan;
+          eligible = plan.eligibleQuestions;
+        } else {
+          const all = await loadQuestionBank();
+          eligible = filterBank(all, { topic, type });
+        }
         const eligibleCount = eligible.length;
 
         let requestedCount = null;
@@ -689,7 +811,7 @@
             eligibleCount: 0,
             requestedCount,
             error:
-              topic === "missed"
+              isRetry
                 ? "No previously missed questions found yet. Complete a run with missed items first."
                 : "No published questions match your current filters. Reset filters to see available items."
           };
@@ -744,6 +866,8 @@
           topic,
           type,
           quickReview,
+          isRetry,
+          sourceAttemptId: sourceAttemptId || null,
           status: "active",
           startedAt: nowDate.toISOString(),
           deadlineAt,
@@ -756,7 +880,10 @@
         };
         persistActiveRun();
 
-        return serializeActiveRun(activeRun, nowDate);
+        const serialized = serializeActiveRun(activeRun, nowDate);
+        serialized.isRetry = isRetry;
+        serialized.sourceAttemptId = sourceAttemptId || null;
+        return serialized;
       },
 
       async toggleFlag(payload = {}) {
@@ -981,8 +1108,128 @@
         return out;
       },
 
-      async getPastRuns() {
-        return { ok: true, runs: readRunsAscending().slice().reverse() };
+      async getPastRuns(filters = {}) {
+        const runs = filterStoredRuns(readRunsAscending().slice().reverse(), filters || {});
+        return { ok: true, filters: filters || {}, runs };
+      },
+
+      async getRunDetail(attemptId) {
+        const runs = readRunsAscending().slice().reverse();
+        const found = runs.find((r) => r.attemptId === attemptId);
+        if (!found) {
+          throw new Error("Saved result not found.");
+        }
+        const retryAttempts = runs
+          .filter((r) => r.sourceAttemptId === attemptId)
+          .map((r) => ({
+            attemptId: r.attemptId,
+            resultId: r.resultId || `res-${r.attemptId}`,
+            score: r.score,
+            total: r.total,
+            accuracy: r.accuracy,
+            recordedAt: r.recordedAt
+          }));
+        return {
+          ok: true,
+          run: Object.assign({}, found, { retryAttempts })
+        };
+      },
+
+      async exportSummary(opts = {}) {
+        const format = opts && opts.format === "csv" ? "csv" : "json";
+        const params = (opts && opts.params) || {};
+        const allDesc = readRunsAscending().slice().reverse();
+        let exportRuns;
+        let slug = "history";
+
+        if (params.attemptId) {
+          const found = allDesc.find((r) => r.attemptId === params.attemptId);
+          if (!found) throw new Error("Result not found for export.");
+          exportRuns = [found];
+          slug = String(params.attemptId).replace(/[^a-zA-Z0-9_-]/g, "") || "run";
+        } else {
+          exportRuns = filterStoredRuns(allDesc, params);
+        }
+
+        if (format === "csv") {
+          const headers = [
+            "exportType",
+            "restorableBackup",
+            "resultId",
+            "attemptId",
+            "recordedAt",
+            "mode",
+            "bankId",
+            "topic",
+            "score",
+            "total",
+            "correctCount",
+            "wrongCount",
+            "blankCount",
+            "accuracyPct",
+            "closeReason",
+            "secondsElapsed",
+            "isRetry",
+            "sourceAttemptId"
+          ];
+          const lines = [headers.join(",")];
+          exportRuns.forEach((run) => {
+            const total = Number(run.total || 0);
+            const score = Number(run.score || 0);
+            const correct = Number(run.correctCount ?? score);
+            const wrong = Number(run.wrongCount ?? 0);
+            const blank = Number(run.blankCount ?? Math.max(0, total - correct - wrong));
+            const pct = typeof run.accuracy === "number" ? run.accuracy : total > 0 ? Math.round((correct / total) * 100) : 0;
+            lines.push(
+              [
+                escapeCsvCell("quizite-summary"),
+                escapeCsvCell("false"),
+                escapeCsvCell(run.resultId || ""),
+                escapeCsvCell(run.attemptId || ""),
+                escapeCsvCell(run.recordedAt || ""),
+                escapeCsvCell(run.mode || "practice"),
+                escapeCsvCell(run.bankId || "sp301"),
+                escapeCsvCell(run.topic || "all", true),
+                escapeCsvCell(score),
+                escapeCsvCell(total),
+                escapeCsvCell(correct),
+                escapeCsvCell(wrong),
+                escapeCsvCell(blank),
+                escapeCsvCell(pct),
+                escapeCsvCell(run.closeReason || "manual"),
+                escapeCsvCell(Number(run.secondsElapsed || 0)),
+                escapeCsvCell(run.isRetry ? "true" : "false"),
+                escapeCsvCell(run.sourceAttemptId || "")
+              ].join(",")
+            );
+          });
+          return {
+            ok: true,
+            format: "csv",
+            mimeType: "text/csv;charset=utf-8",
+            filename: `quizite-summary-only-${slug}.csv`,
+            content: `${lines.join("\n")}\n`
+          };
+        }
+
+        const payload = {
+          exportType: "quizite-summary",
+          schemaType: "summary-only",
+          formatVersion: "1",
+          restorableBackup: false,
+          warning: "Summary export only. Not a workspace backup and cannot be used to restore Quizite data.",
+          exportedAt: nowFn().toISOString(),
+          filters: params,
+          runCount: exportRuns.length,
+          runs: exportRuns
+        };
+        return {
+          ok: true,
+          format: "json",
+          mimeType: "application/json;charset=utf-8",
+          filename: `quizite-summary-only-${slug}.json`,
+          content: JSON.stringify(payload, null, 2)
+        };
       },
 
       async clearPastRuns() {

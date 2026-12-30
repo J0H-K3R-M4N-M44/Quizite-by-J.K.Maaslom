@@ -7,6 +7,24 @@ $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $pdo = quizite_ensure_v1_ready();
 
 if ($method === 'GET') {
+    // Missed-item retry preview (B13 / S18 / T21 / D05) — strips internal answer keys before returning
+    if (!empty($_GET['retryPreview'])) {
+        $srcId = isset($_GET['sourceAttemptId']) ? trim((string) $_GET['sourceAttemptId']) : '';
+        $plan = quizite_prepare_retry_plan($pdo, $srcId !== '' ? $srcId : null, [
+            'bankId' => $_GET['bankId'] ?? 'all',
+            'mode'   => $_GET['mode'] ?? '',
+            'type'   => $_GET['type'] ?? 'all',
+        ]);
+        if (empty($plan['ok'])) {
+            $status = (int) ($plan['httpStatus'] ?? 400);
+            unset($plan['httpStatus']);
+            send_json($plan, $status);
+        }
+        // Never leak answer keys or choices in retry preview
+        unset($plan['eligibleQuestions']);
+        send_json($plan);
+    }
+
     // Eligibility preview count without creating an attempt (S07)
     if (!empty($_GET['preview'])) {
         $eligible = quizite_select_eligible_questions($pdo, [

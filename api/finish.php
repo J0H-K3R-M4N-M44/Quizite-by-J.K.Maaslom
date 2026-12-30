@@ -3,10 +3,46 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/includes/bootstrap.php';
 
-function quizite_load_combined_runs(PDO $pdo): array
+/**
+ * Filter legacy fallback summary records using the same bank, mode, and UTC date filters as v1 results.
+ *
+ * @param list<array<string, mixed>> $legacyRuns
+ * @param array<string, string> $filters
+ * @return list<array<string, mixed>>
+ */
+function quizite_filter_legacy_runs(array $legacyRuns, array $filters): array
 {
-    $v1Runs = quizite_list_all_results($pdo);
-    $legacyRuns = array_reverse(load_past_runs_records());
+    $bankId = $filters['bankId'] ?? '';
+    $mode = $filters['mode'] ?? '';
+    $dateFrom = $filters['dateFrom'] ?? '';
+    $dateTo = $filters['dateTo'] ?? '';
+
+    return array_values(array_filter($legacyRuns, static function (array $run) use ($bankId, $mode, $dateFrom, $dateTo): bool {
+        if ($bankId !== '' && $bankId !== 'all' && (($run['bankId'] ?? 'sp301') !== $bankId)) {
+            return false;
+        }
+        if (in_array($mode, ['practice', 'exam'], true) && (($run['mode'] ?? 'practice') !== $mode)) {
+            return false;
+        }
+        $rec = (string) ($run['recordedAt'] ?? '');
+        if ($dateFrom !== '' && $rec !== '' && $rec < ($dateFrom . 'T00:00:00Z')) {
+            return false;
+        }
+        if ($dateTo !== '' && $rec !== '' && $rec > ($dateTo . 'T23:59:59Z')) {
+            return false;
+        }
+        return true;
+    }));
+}
+
+/**
+ * @param array<string, string> $filters
+ * @return list<array<string, mixed>>
+ */
+function quizite_load_combined_runs(PDO $pdo, array $filters = [], bool $includeItems = false): array
+{
+    $v1Runs = quizite_list_results($pdo, $filters, $includeItems);
+    $legacyRuns = quizite_filter_legacy_runs(array_reverse(load_past_runs_records()), $filters);
     return array_merge($v1Runs, $legacyRuns);
 }
 
@@ -14,9 +50,64 @@ $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $pdo = quizite_ensure_v1_ready();
 
 if ($method === 'GET') {
+    $attemptIdParam = isset($_GET['attemptId']) ? trim((string) $_GET['attemptId']) : '';
+    $exportFormat = isset($_GET['export']) ? strtolower(trim((string) $_GET['export'])) : '';
+    $filters = [
+        'bankId'   => isset($_GET['bankId']) ? trim((string) $_GET['bankId']) : 'all',
+        'mode'     => isset($_GET['mode']) ? strtolower(trim((string) $_GET['mode'])) : 'all',
+        'dateFrom' => quizite_normalize_date_filter(isset($_GET['dateFrom']) ? (string) $_GET['dateFrom'] : null),
+        'dateTo'   => quizite_normalize_date_filter(isset($_GET['dateTo']) ? (string) $_GET['dateTo'] : null),
+    ];
+
+    // Summary-only CSV or JSON export (B14 / S20 / T24) — single attempt or filtered history
+    if (in_array($exportFormat, ['json', 'csv'], true)) {
+        if ($attemptIdParam !== '') {
+            $detail = quizite_get_result_detail($pdo, $attemptIdParam);
+            if ($detail === null) {
+                send_json(['ok' => false, 'error' => 'Result not found for export.'], 404);
+            }
+            $exportRuns = [$detail];
+            $exportFilters = ['attemptId' => $attemptIdParam];
+            $slug = preg_replace('/[^a-zA-Z0-9_-]/', '', $attemptIdParam) ?: 'run';
+        } else {
+            $exportRuns = quizite_load_combined_runs($pdo, $filters, $exportFormat === 'json');
+            $exportFilters = $filters;
+            $slug = 'history';
+        }
+
+        if ($exportFormat === 'csv') {
+            header('Content-Type: text/csv; charset=utf-8');
+            header("Content-Disposition: attachment; filename=\"quizite-summary-only-{$slug}.csv\"");
+            echo quizite_build_summary_export_csv($exportRuns);
+            exit;
+        }
+
+        header('Content-Type: application/json; charset=utf-8');
+        header("Content-Disposition: attachment; filename=\"quizite-summary-only-{$slug}.json\"");
+        echo json_encode(
+            quizite_build_summary_export_json($exportRuns, $exportFilters),
+            JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE
+        );
+        exit;
+    }
+
+    // Single pinned result detail view (B13 / S17 / T20)
+    if ($attemptIdParam !== '') {
+        $detail = quizite_get_result_detail($pdo, $attemptIdParam);
+        if ($detail === null) {
+            send_json(['ok' => false, 'error' => 'Saved result not found.'], 404);
+        }
+        send_json([
+            'ok'  => true,
+            'run' => $detail,
+        ]);
+    }
+
+    // Filtered history listing (B13 / S17 / T20)
     send_json([
-        'ok'   => true,
-        'runs' => quizite_load_combined_runs($pdo),
+        'ok'      => true,
+        'filters' => $filters,
+        'runs'    => quizite_load_combined_runs($pdo, $filters, false),
     ]);
 }
 

@@ -1140,9 +1140,253 @@ final class QuiziteDeployManager
                 return false;
             }
 
-            // Clean isolated M3 runs before B06 subdir check
+            // Clean isolated M3 runs before M4 B13-B14 verification
             $this->httpJson('POST', "{$baseUrl}/api/finish.php", ['action' => 'clear'], $cookie);
             echo "[OK]   B10-B12 receipts/replay, stale-version 409, Exam flags/privacy/clock boundaries (09:09:59/09:10:00/09:10:01), atomic expiry, 0/10 double-reopen, and abandon verified.\n";
+
+            // 6c. M4 (B13-B14): History filters, pinned revision detail, D05 edited-key retry, 6/10->4/4 retry, archive exclusions & CSV/JSON summary exports
+            // Create standard 10-item Practice run (6 correct, 2 wrong, 2 blank = 6/10, 60%) on Dec 29
+            $m4SrcStart = $this->httpJson('POST', "{$baseUrl}/api/start.php", [
+                'mode' => 'practice', 'bankId' => 'sp301', 'type' => 'mcq', 'count' => 10, 'seed' => 21,
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-29T11:55:00Z']);
+            $m4SrcId = (string) ($m4SrcStart['json']['attemptId'] ?? '');
+            $m4SrcQs = $m4SrcStart['json']['questions'] ?? [];
+            for ($i = 0; $i < 8; $i++) {
+                $qItem = $m4SrcQs[$i];
+                $wantRight = ($i < 6);
+                $expectedTxt = $correctTextByPrompt[$qItem['prompt']] ?? '';
+                $pick = null;
+                foreach ($qItem['choices'] as $ch) {
+                    if ($wantRight && $ch['text'] === $expectedTxt) { $pick = $ch['id']; break; }
+                    if (!$wantRight && $ch['text'] !== $expectedTxt) { $pick = $ch['id']; break; }
+                }
+                $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                    'attemptId' => $m4SrcId, 'attemptItemId' => $qItem['attemptItemId'], 'choiceId' => $pick,
+                ], $cookie, ['X-Quizite-Test-Now: 2026-12-29T11:57:00Z']);
+            }
+            $m4SrcFin = $this->httpJson('POST', "{$baseUrl}/api/finish.php", [
+                'attemptId' => $m4SrcId, 'secondsElapsed' => 180,
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-29T12:00:00Z']);
+            if ((int) ($m4SrcFin['json']['run']['correctCount'] ?? -1) !== 6 || (int) ($m4SrcFin['json']['run']['accuracy'] ?? -1) !== 60) {
+                echo "[FAIL] M4 source 6/10 run creation failed.\n";
+                return false;
+            }
+
+            // Create a second Exam run on custom bank on Dec 30 for bank/mode/date filtering (T20)
+            $m4ExamStart = $this->httpJson('POST', "{$baseUrl}/api/start.php", [
+                'mode' => 'exam', 'bankId' => $customBankId, 'seed' => 22,
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-30T13:58:00Z']);
+            $m4ExamId = (string) ($m4ExamStart['json']['attemptId'] ?? '');
+            $this->httpJson('POST', "{$baseUrl}/api/finish.php", [
+                'attemptId' => $m4ExamId, 'secondsElapsed' => 45,
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-30T14:00:00Z']);
+
+            // Verify bank, mode, and UTC date filters (T20)
+            $fBank = $this->httpJson('GET', "{$baseUrl}/api/finish.php?bankId=sp301", null, $cookie);
+            $fMode = $this->httpJson('GET', "{$baseUrl}/api/finish.php?mode=exam", null, $cookie);
+            $fDec30 = $this->httpJson('GET', "{$baseUrl}/api/finish.php?dateFrom=2026-12-30&dateTo=2026-12-30", null, $cookie);
+            $fDec29 = $this->httpJson('GET', "{$baseUrl}/api/finish.php?dateFrom=2026-12-29&dateTo=2026-12-29", null, $cookie);
+            if (
+                count($fBank['json']['runs'] ?? []) !== 1 || ($fBank['json']['runs'][0]['attemptId'] ?? '') !== $m4SrcId
+                || count($fMode['json']['runs'] ?? []) !== 1 || ($fMode['json']['runs'][0]['attemptId'] ?? '') !== $m4ExamId
+                || count($fDec30['json']['runs'] ?? []) !== 1 || ($fDec30['json']['runs'][0]['attemptId'] ?? '') !== $m4ExamId
+                || count($fDec29['json']['runs'] ?? []) !== 1 || ($fDec29['json']['runs'][0]['attemptId'] ?? '') !== $m4SrcId
+            ) {
+                echo "[FAIL] B13 history filtering by bank, mode, and UTC date failed.\n";
+                return false;
+            }
+
+            // Edit one of the 4 missed items from the 6/10 run (r1 -> r2) and verify History detail keeps r1 verbatim (T20 / D05)
+            $editedTarget = $m4SrcQs[6]; // index 6 was answered wrong
+            $origPromptR1 = (string) $editedTarget['prompt'];
+            $origKeyR1 = (string) ($correctTextByPrompt[$origPromptR1] ?? '');
+            $editM4 = $this->httpJson('POST', "{$baseUrl}/api/questions.php", [
+                'action'      => 'publish',
+                'bankId'      => 'sp301',
+                'questionUid' => $editedTarget['questionUid'],
+                'type'        => 'mcq',
+                'topic'       => $editedTarget['topic'],
+                'prompt'      => 'Edited M4 Prompt R2',
+                'options'     => ['Edited Key R2', 'Alt B', 'Alt C', 'Alt D'],
+                'answerIndex' => 0,
+                'rationale'   => 'Edited M4 Rationale R2',
+            ], $cookie);
+            $detailPinned = $this->httpJson('GET', "{$baseUrl}/api/finish.php?attemptId=" . rawurlencode($m4SrcId), null, $cookie);
+            $pinnedEntry = null;
+            foreach ($detailPinned['json']['run']['items'] ?? [] as $itRow) {
+                if (($itRow['questionUid'] ?? '') === $editedTarget['questionUid']) {
+                    $pinnedEntry = $itRow;
+                    break;
+                }
+            }
+            if (
+                empty($editM4['json']['ok'])
+                || !$pinnedEntry
+                || ($pinnedEntry['prompt'] ?? '') !== $origPromptR1
+                || ($pinnedEntry['correctAnswer'] ?? '') !== $origKeyR1
+                || (int) ($pinnedEntry['revisionNumber'] ?? 0) !== 1
+            ) {
+                echo "[FAIL] B13 pinned history detail did not preserve original r1 wording/key after question edit.\n";
+                return false;
+            }
+
+            // Retry Preview must disclose the edited item (r1 -> r2) without leaking answer keys (D05 / T21)
+            $retryPrev = $this->httpJson('GET', "{$baseUrl}/api/start.php?retryPreview=1&sourceAttemptId=" . rawurlencode($m4SrcId), null, $cookie);
+            if (
+                $retryPrev['status'] !== 200
+                || (int) ($retryPrev['json']['eligibleCount'] ?? -1) !== 4
+                || (int) ($retryPrev['json']['editedCount'] ?? -1) !== 1
+                || (int) ($retryPrev['json']['editedItems'][0]['sourceRevisionNumber'] ?? 0) !== 1
+                || (int) ($retryPrev['json']['editedItems'][0]['currentRevisionNumber'] ?? 0) !== 2
+                || str_contains($retryPrev['body'], '"correctAnswer"')
+                || str_contains($retryPrev['body'], '"answerIndex"')
+            ) {
+                echo "[FAIL] B13 retry preview D05 edited-item notice or privacy check failed.\n";
+                return false;
+            }
+
+            // Start separate 4-item missed retry, answer 4/4 perfectly (using new r2 key for edited item), verify original remains 6/10 (T21)
+            $retryStart = $this->httpJson('POST', "{$baseUrl}/api/start.php", [
+                'mode' => 'practice', 'sourceAttemptId' => $m4SrcId, 'seed' => 23,
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-30T15:00:00Z']);
+            $retryAttemptId = (string) ($retryStart['json']['attemptId'] ?? '');
+            $retryQs = $retryStart['json']['questions'] ?? [];
+            if (count($retryQs) !== 4 || empty($retryStart['json']['isRetry']) || ($retryStart['json']['sourceAttemptId'] ?? '') !== $m4SrcId) {
+                echo "[FAIL] B13 missed-item retry did not start a separate 4-item attempt linked to sourceAttemptId.\n";
+                return false;
+            }
+            $sawR2Prompt = false;
+            foreach ($retryQs as $rq) {
+                if ($rq['questionUid'] === $editedTarget['questionUid']) {
+                    $sawR2Prompt = ($rq['prompt'] === 'Edited M4 Prompt R2');
+                    $wantTxt = 'Edited Key R2';
+                } else {
+                    $wantTxt = $correctTextByPrompt[$rq['prompt']] ?? '';
+                }
+                $pickId = null;
+                foreach ($rq['choices'] as $ch) {
+                    if ($ch['text'] === $wantTxt) { $pickId = $ch['id']; break; }
+                }
+                $this->httpJson('POST', "{$baseUrl}/api/grade.php", [
+                    'attemptId' => $retryAttemptId, 'attemptItemId' => $rq['attemptItemId'], 'choiceId' => $pickId,
+                ], $cookie, ['X-Quizite-Test-Now: 2026-12-30T15:01:00Z']);
+            }
+            $retryFin = $this->httpJson('POST', "{$baseUrl}/api/finish.php", [
+                'attemptId' => $retryAttemptId, 'secondsElapsed' => 50,
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-30T15:02:00Z']);
+            $origAfterRetry = $this->httpJson('GET', "{$baseUrl}/api/finish.php?attemptId=" . rawurlencode($m4SrcId), null, $cookie);
+            if (
+                !$sawR2Prompt
+                || (int) ($retryFin['json']['run']['correctCount'] ?? -1) !== 4
+                || (int) ($retryFin['json']['run']['total'] ?? -1) !== 4
+                || empty($retryFin['json']['run']['cleanSweep'])
+                || (int) ($origAfterRetry['json']['run']['correctCount'] ?? -1) !== 6
+                || (int) ($origAfterRetry['json']['run']['accuracy'] ?? -1) !== 60
+                || count($origAfterRetry['json']['run']['retryAttempts'] ?? []) !== 1
+            ) {
+                echo "[FAIL] B13 4/4 retry or preservation of original 6/10 run failed.\n";
+                return false;
+            }
+
+            // Overlapping histories deduplication check (B13 review note)
+            $overlapStart = $this->httpJson('POST', "{$baseUrl}/api/start.php", [
+                'mode' => 'practice', 'bankId' => 'sp301', 'type' => 'mcq', 'count' => 10, 'seed' => 21,
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-30T15:10:00Z']);
+            $this->httpJson('POST', "{$baseUrl}/api/finish.php", [
+                'attemptId' => $overlapStart['json']['attemptId'], 'secondsElapsed' => 10,
+            ], $cookie, ['X-Quizite-Test-Now: 2026-12-30T15:11:00Z']);
+            $multiRetryPrev = $this->httpJson('GET', "{$baseUrl}/api/start.php?retryPreview=1&bankId=sp301", null, $cookie);
+            $multiUids = $multiRetryPrev['json']['eligibleQuestionUids'] ?? [];
+            if (count($multiUids) !== count(array_unique($multiUids)) || count($multiUids) !== 10) {
+                echo "[FAIL] B13 overlapping-history retry deduplication by question_uid failed.\n";
+                return false;
+            }
+
+            // Archived exclusion variants: archive 1 -> offers 3; archive all 4 -> 0 eligible & suggestLibrary=true (T21)
+            $missedUids4 = [
+                $m4SrcQs[6]['questionUid'],
+                $m4SrcQs[7]['questionUid'],
+                $m4SrcQs[8]['questionUid'],
+                $m4SrcQs[9]['questionUid'],
+            ];
+            $this->httpJson('POST', "{$baseUrl}/api/questions.php", [
+                'action' => 'archive', 'bankId' => 'sp301', 'questionUid' => $missedUids4[0],
+            ], $cookie);
+            $prevAfterArch1 = $this->httpJson('GET', "{$baseUrl}/api/start.php?retryPreview=1&sourceAttemptId=" . rawurlencode($m4SrcId), null, $cookie);
+            if ((int) ($prevAfterArch1['json']['eligibleCount'] ?? -1) !== 3 || (int) ($prevAfterArch1['json']['excludedCount'] ?? -1) !== 1) {
+                echo "[FAIL] B13 archiving 1 of 4 missed items did not report 3 eligible and 1 excluded.\n";
+                return false;
+            }
+            for ($a = 1; $a < 4; $a++) {
+                $this->httpJson('POST', "{$baseUrl}/api/questions.php", [
+                    'action' => 'archive', 'bankId' => 'sp301', 'questionUid' => $missedUids4[$a],
+                ], $cookie);
+            }
+            $prevAfterArch4 = $this->httpJson('GET', "{$baseUrl}/api/start.php?retryPreview=1&sourceAttemptId=" . rawurlencode($m4SrcId), null, $cookie);
+            $startAfterArch4 = $this->httpJson('POST', "{$baseUrl}/api/start.php", [
+                'mode' => 'practice', 'sourceAttemptId' => $m4SrcId,
+            ], $cookie);
+            if (
+                (int) ($prevAfterArch4['json']['eligibleCount'] ?? -1) !== 0
+                || (int) ($prevAfterArch4['json']['excludedCount'] ?? -1) !== 4
+                || empty($prevAfterArch4['json']['suggestLibrary'])
+                || ($startAfterArch4['json']['code'] ?? '') !== 'ZERO_MATCHES'
+                || empty($startAfterArch4['json']['suggestLibrary'])
+            ) {
+                echo "[FAIL] B13 archiving all 4 missed items did not explain exclusion and suggest Library.\n";
+                return false;
+            }
+            // Restore archived items cleanly
+            foreach ($missedUids4 as $muid) {
+                $this->httpJson('POST', "{$baseUrl}/api/questions.php", [
+                    'action' => 'unarchive', 'bankId' => 'sp301', 'questionUid' => $muid,
+                ], $cookie);
+            }
+
+            // B14 Summary-only JSON & CSV export validation against source 6/10 result (T24)
+            $expJson = $this->httpJson('GET', "{$baseUrl}/api/finish.php?export=json&attemptId=" . rawurlencode($m4SrcId), null, $cookie);
+            $expCsv = $this->httpRequest('GET', "{$baseUrl}/api/finish.php?export=csv&attemptId=" . rawurlencode($m4SrcId), null, $cookie);
+            $jRun = $expJson['json']['runs'][0] ?? null;
+            $csvLines = array_values(array_filter(preg_split('/\r?\n/', trim($expCsv['body'])), static fn (string $l): bool => $l !== ''));
+            $csvHeaders = isset($csvLines[0]) ? str_getcsv($csvLines[0]) : [];
+            $csvValues = isset($csvLines[1]) ? str_getcsv($csvLines[1]) : [];
+            $csvRow = (count($csvHeaders) > 0 && count($csvHeaders) === count($csvValues))
+                ? array_combine($csvHeaders, $csvValues)
+                : [];
+            $csvHasContentType = false;
+            foreach ($expCsv['headers'] as $h) {
+                if (stripos($h, 'Content-Type:') === 0 && stripos($h, 'text/csv') !== false) {
+                    $csvHasContentType = true;
+                }
+            }
+            if (
+                $expJson['status'] !== 200
+                || ($expJson['json']['exportType'] ?? '') !== 'quizite-summary'
+                || ($expJson['json']['schemaType'] ?? '') !== 'summary-only'
+                || ($expJson['json']['restorableBackup'] ?? true) !== false
+                || !$jRun
+                || (int) ($jRun['correctCount'] ?? -1) !== 6
+                || (int) ($jRun['wrongCount'] ?? -1) !== 2
+                || (int) ($jRun['blankCount'] ?? -1) !== 2
+                || (int) ($jRun['accuracy'] ?? -1) !== 60
+                || ($jRun['recordedAt'] ?? '') !== '2026-12-29T12:00:00Z'
+                || $expCsv['status'] !== 200
+                || !$csvHasContentType
+                || ($csvRow['exportType'] ?? '') !== 'quizite-summary'
+                || ($csvRow['restorableBackup'] ?? '') !== 'false'
+                || ($csvRow['recordedAt'] ?? '') !== ($jRun['recordedAt'] ?? '')
+                || ($csvRow['mode'] ?? '') !== ($jRun['mode'] ?? '')
+                || ($csvRow['correctCount'] ?? '') !== '6'
+                || ($csvRow['wrongCount'] ?? '') !== '2'
+                || ($csvRow['blankCount'] ?? '') !== '2'
+                || ($csvRow['accuracyPct'] ?? '') !== '60'
+            ) {
+                echo "[FAIL] B14 summary-only CSV/JSON export validation or cross-format parity failed.\n";
+                return false;
+            }
+
+            $this->httpJson('POST', "{$baseUrl}/api/finish.php", ['action' => 'clear'], $cookie);
+            echo "[OK]   B13-B14 history filters, pinned r1 detail, D05 edited-key retry notice, 6/10->4/4 retry, overlap dedupe, archive exclusions, and CSV/JSON summary export parity verified.\n";
 
             // 7. Verify B06 idempotent starter bank loading, provenance reconciliation, and SQLite backup in clean subdir
             if (in_array('sqlite', PDO::getAvailableDrivers(), true)) {
@@ -1378,6 +1622,42 @@ const bank = JSON.parse(fs.readFileSync(bankPath, "utf8"));
   assert.strictEqual(exFin.ok, true);
   assert.strictEqual(exFin.run.total, 5);
 
+  // M4 parity: history filters, pinned detail, separate retry preserving original run, and CSV/JSON summary export parity
+  const examOnlyRuns = await engine.getPastRuns({ mode: "exam" });
+  assert.strictEqual(examOnlyRuns.runs.length, 1);
+  assert.strictEqual(examOnlyRuns.runs[0].attemptId, exFin.run.attemptId);
+
+  const detRes = await engine.getRunDetail(exFin.run.attemptId);
+  assert.strictEqual(detRes.ok, true);
+  assert.strictEqual(Array.isArray(detRes.run.items), true);
+  assert.strictEqual(detRes.run.items.length, 5);
+
+  const retryPlan = await engine.previewRetry({ sourceAttemptId: exFin.run.attemptId });
+  assert.strictEqual(retryPlan.ok, true);
+  assert.strictEqual(retryPlan.eligibleCount, exFin.run.missed.length);
+
+  if (retryPlan.eligibleCount > 0) {
+    const retryRun = await engine.startRun({ mode: "practice", sourceAttemptId: exFin.run.attemptId });
+    assert.strictEqual(retryRun.ok, true);
+    assert.strictEqual(retryRun.isRetry, true);
+    assert.strictEqual(retryRun.sourceAttemptId, exFin.run.attemptId);
+    assert.strictEqual(retryRun.total, retryPlan.eligibleCount);
+    const retryFin = await engine.finishRun({ secondsElapsed: 20 });
+    assert.strictEqual(retryFin.ok, true);
+    const srcStill = await engine.getRunDetail(exFin.run.attemptId);
+    assert.strictEqual(srcStill.run.score, exFin.run.score);
+    assert.strictEqual(srcStill.run.retryAttempts.length, 1);
+  }
+
+  const expJ = await engine.exportSummary({ format: "json", params: { attemptId: exFin.run.attemptId } });
+  const expC = await engine.exportSummary({ format: "csv", params: { attemptId: exFin.run.attemptId } });
+  const parsedJ = JSON.parse(expJ.content);
+  assert.strictEqual(parsedJ.exportType, "quizite-summary");
+  assert.strictEqual(parsedJ.restorableBackup, false);
+  assert.strictEqual(parsedJ.runs.length, 1);
+  assert.ok(expC.content.includes('"quizite-summary","false"'));
+  assert.ok(expC.content.includes(parsedJ.runs[0].recordedAt));
+
   const cleared = await engine.clearPastRuns();
   assert.strictEqual(cleared.ok, true);
   assert.strictEqual(cleared.runs.length, 0);
@@ -1394,7 +1674,7 @@ JS;
             return false;
         }
 
-        echo "[OK]   Static engine contract parity verified via Node (preferences, Practice, Exam privacy/flags/versions/replay, history, clear).\n";
+        echo "[OK]   Static engine contract parity verified via Node (Practice, Exam privacy/flags/versions, History filters/detail, Retry, Summary exports).\n";
         return true;
     }
 

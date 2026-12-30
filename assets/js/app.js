@@ -43,6 +43,10 @@ document.addEventListener("DOMContentLoaded", () => {
     staleConflict: null,
     finishOperationId: null,
     pastRuns: [],
+    historyFilters: { bankId: "all", mode: "all", dateFrom: "", dateTo: "" },
+    lastSummaryRun: null,
+    selectedDetailRun: null,
+    pendingRetrySourceId: null,
     pendingStartRequest: null,
     // Library & Editor state
     banks: [],
@@ -194,8 +198,18 @@ document.addEventListener("DOMContentLoaded", () => {
   const summaryEyebrow = document.getElementById("summary-eyebrow");
   const summaryExpiredBanner = document.getElementById("summary-expired-banner");
   const summaryExpiredText = document.getElementById("summary-expired-text");
+  const summaryRetryBtn = document.getElementById("summary-retry-btn");
+  const summaryExportJsonBtn = document.getElementById("summary-export-json-btn");
+  const summaryExportCsvBtn = document.getElementById("summary-export-csv-btn");
 
-  // History
+  // History & Pinned Result Detail (B13 / B14)
+  const historyListPanel = document.getElementById("history-list-panel");
+  const historyDetailPanel = document.getElementById("history-detail-panel");
+  const historyBankFilter = document.getElementById("history-bank-filter");
+  const historyModeFilter = document.getElementById("history-mode-filter");
+  const historyDateFrom = document.getElementById("history-date-from");
+  const historyDateTo = document.getElementById("history-date-to");
+  const historyResetFiltersBtn = document.getElementById("history-reset-filters-btn");
   const historyList = document.getElementById("history-list");
   const historyStatusNote = document.getElementById("history-status-note");
   const refreshHistoryBtn = document.getElementById("refresh-history-btn");
@@ -203,6 +217,20 @@ document.addEventListener("DOMContentLoaded", () => {
   const exportJsonBtn = document.getElementById("export-json-btn");
   const exportCsvBtn = document.getElementById("export-csv-btn");
   const viewHistoryBtn = document.getElementById("view-history-btn");
+
+  const backToHistoryListBtn = document.getElementById("back-to-history-list-btn");
+  const detailResultHeading = document.getElementById("detail-result-heading");
+  const detailResultMeta = document.getElementById("detail-result-meta");
+  const detailRetryBtn = document.getElementById("detail-retry-btn");
+  const detailExportJsonBtn = document.getElementById("detail-export-json-btn");
+  const detailExportCsvBtn = document.getElementById("detail-export-csv-btn");
+  const detailScore = document.getElementById("detail-score");
+  const detailAccuracy = document.getElementById("detail-accuracy");
+  const detailBreakdown = document.getElementById("detail-breakdown");
+  const detailTime = document.getElementById("detail-time");
+  const detailRetriesBanner = document.getElementById("detail-retries-banner");
+  const detailRetriesText = document.getElementById("detail-retries-text");
+  const detailItemsList = document.getElementById("detail-items-list");
 
   // Modals
   const previewModal = document.getElementById("preview-modal");
@@ -222,6 +250,17 @@ document.addEventListener("DOMContentLoaded", () => {
   const abandonModal = document.getElementById("abandon-modal");
   const abandonCancelBtn = document.getElementById("abandon-cancel-btn");
   const abandonConfirmBtn = document.getElementById("abandon-confirm-btn");
+
+  const retryModal = document.getElementById("retry-modal");
+  const retryModalSummary = document.getElementById("retry-modal-summary");
+  const retryModalExclusions = document.getElementById("retry-modal-exclusions");
+  const retryExclusionList = document.getElementById("retry-exclusion-list");
+  const retryModalEdits = document.getElementById("retry-modal-edits");
+  const retryPolicyNote = document.getElementById("retry-policy-note");
+  const retryEditedList = document.getElementById("retry-edited-list");
+  const retryCancelBtn = document.getElementById("retry-cancel-btn");
+  const retryOpenLibraryBtn = document.getElementById("retry-open-library-btn");
+  const retryConfirmBtn = document.getElementById("retry-confirm-btn");
 
   // Init runtime notices
   if (runtimeModeNotice && capabilities.notice) {
@@ -246,7 +285,8 @@ document.addEventListener("DOMContentLoaded", () => {
     return (
       !previewModal.classList.contains("is-hidden") ||
       !finishModal.classList.contains("is-hidden") ||
-      !abandonModal.classList.contains("is-hidden")
+      !abandonModal.classList.contains("is-hidden") ||
+      !retryModal.classList.contains("is-hidden")
     );
   }
 
@@ -384,6 +424,25 @@ document.addEventListener("DOMContentLoaded", () => {
 
     if (Array.from(setupBankSelect.options).some((o) => o.value === currentBank)) {
       setupBankSelect.value = currentBank;
+    }
+
+    // Keep History bank filter in sync while preserving selected value (T20)
+    if (historyBankFilter) {
+      const prevHistBank = state.historyFilters.bankId || historyBankFilter.value || "all";
+      historyBankFilter.replaceChildren();
+      const allHistOpt = document.createElement("option");
+      allHistOpt.value = "all";
+      allHistOpt.textContent = "All Banks";
+      historyBankFilter.appendChild(allHistOpt);
+      state.banks.forEach((bank) => {
+        const opt = document.createElement("option");
+        opt.value = bank.id;
+        opt.textContent = bank.title;
+        historyBankFilter.appendChild(opt);
+      });
+      if (Array.from(historyBankFilter.options).some((o) => o.value === prevHistBank)) {
+        historyBankFilter.value = prevHistBank;
+      }
     }
 
     populateTopicFilterForBank(setupBankSelect.value);
@@ -2064,6 +2123,12 @@ document.addEventListener("DOMContentLoaded", () => {
       opts.autoSubmitted || opts.autoExpiredOnReopen || (runRecord && runRecord.closeReason === "expired")
     );
 
+    state.lastSummaryRun = runRecord || null;
+    const hasSummaryMissed = Boolean(runRecord && runRecord.attemptId && missedItems.length > 0);
+    summaryRetryBtn.classList.toggle("is-hidden", !hasSummaryMissed);
+    summaryExportJsonBtn.classList.toggle("is-hidden", !(runRecord && runRecord.attemptId));
+    summaryExportCsvBtn.classList.toggle("is-hidden", !(runRecord && runRecord.attemptId));
+
     summaryEyebrow.textContent = wasExpired ? "Exam Time Expired" : "Run Complete";
     if (wasExpired) {
       summaryExpiredText.textContent = opts.autoExpiredOnReopen
@@ -2091,7 +2156,7 @@ document.addEventListener("DOMContentLoaded", () => {
       missedItems.forEach((item) => {
         const li = document.createElement("li");
         const statusTag = document.createElement("span");
-        statusTag.className = "status-pill";
+        statusTag.className = `status-pill ${item.status === "wrong" ? "is-wrong" : ""}`;
         statusTag.textContent = item.status === "blank" ? "Blank" : "Wrong";
 
         const promptStrong = document.createElement("strong");
@@ -2160,15 +2225,65 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // ---------------------------------------------------------------------------
-  // History & Exports
+  // History Filters, Pinned Result Detail, Retry Preview & Summary Exports (B13 / B14)
   // ---------------------------------------------------------------------------
+
+  function readHistoryFiltersFromUi() {
+    state.historyFilters = {
+      bankId: historyBankFilter ? historyBankFilter.value || "all" : "all",
+      mode: historyModeFilter ? historyModeFilter.value || "all" : "all",
+      dateFrom: historyDateFrom ? historyDateFrom.value || "" : "",
+      dateTo: historyDateTo ? historyDateTo.value || "" : ""
+    };
+    return state.historyFilters;
+  }
+
+  function applyHistoryFiltersToUi() {
+    if (historyBankFilter) historyBankFilter.value = state.historyFilters.bankId || "all";
+    if (historyModeFilter) historyModeFilter.value = state.historyFilters.mode || "all";
+    if (historyDateFrom) historyDateFrom.value = state.historyFilters.dateFrom || "";
+    if (historyDateTo) historyDateTo.value = state.historyFilters.dateTo || "";
+  }
+
+  function triggerDownload(filename, mimeType, content) {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  async function runSummaryExport(format, params = {}) {
+    try {
+      const res = await client.exportSummary({ format, params });
+      if (res && res.ok) {
+        triggerDownload(res.filename, res.mimeType, res.content);
+        if (historyStatusNote && !views.history.classList.contains("is-hidden")) {
+          historyStatusNote.textContent = `Downloaded ${res.filename} (summary-only report; not a restorable backup).`;
+        }
+      }
+    } catch (err) {
+      alert(`Could not export summary (${format.toUpperCase()}): ${err.message}`);
+    }
+  }
 
   function renderHistoryList(runs) {
     historyList.replaceChildren();
     if (!Array.isArray(runs) || runs.length === 0) {
       const emptyNote = document.createElement("p");
       emptyNote.className = "helper-note";
-      emptyNote.textContent = "No completed runs saved yet.";
+      const hasFilters =
+        state.historyFilters.bankId !== "all" ||
+        state.historyFilters.mode !== "all" ||
+        state.historyFilters.dateFrom !== "" ||
+        state.historyFilters.dateTo !== "";
+      emptyNote.textContent = hasFilters
+        ? "No saved runs match your active history filters."
+        : "No completed runs saved yet.";
       historyList.appendChild(emptyNote);
       return;
     }
@@ -2176,15 +2291,18 @@ document.addEventListener("DOMContentLoaded", () => {
     runs.forEach((run) => {
       const total = Number(run.total || 0);
       const score = Number(run.score || 0);
-      const pct = typeof run.accuracy === "number"
-        ? run.accuracy
-        : total > 0
-          ? Math.round((score / total) * 100)
-          : 0;
+      const pct =
+        typeof run.accuracy === "number"
+          ? run.accuracy
+          : total > 0
+            ? Math.round((score / total) * 100)
+            : 0;
       const modeLabel = run.mode === "exam" ? "Exam Sim" : "Practice";
+      const retryTag = run.isRetry ? " (Retry)" : "";
+      const bankLabel = run.bankTitle || run.bankId || "SP 301";
       const topicLabel =
         run.topic === "missed"
-          ? "Missed Items Only"
+          ? "Missed Items Retry"
           : run.topic && run.topic !== "all"
             ? run.topic
             : "All Topics";
@@ -2198,10 +2316,10 @@ document.addEventListener("DOMContentLoaded", () => {
       const head = document.createElement("div");
       head.className = "history-item-head";
       const scoreTitle = document.createElement("strong");
-      scoreTitle.textContent = `${modeLabel} • ${score} / ${total} (${pct}%)`;
+      scoreTitle.textContent = `${modeLabel}${retryTag} • ${score} / ${total} (${pct}%)`;
       const topicBadge = document.createElement("span");
       topicBadge.className = "badge badge-topic";
-      topicBadge.textContent = String(topicLabel);
+      topicBadge.textContent = `${bankLabel} · ${topicLabel}`;
       head.append(scoreTitle, topicBadge);
 
       const meta = document.createElement("div");
@@ -2210,38 +2328,46 @@ document.addEventListener("DOMContentLoaded", () => {
         typeof run.blankCount === "number"
           ? ` • ${run.correctCount ?? score} correct, ${run.wrongCount ?? 0} wrong, ${run.blankCount} blank`
           : "";
-      meta.textContent = `Time: ${timeLabel} • ${dateLabel}${breakdownText}`;
+      const closeLabel = run.closeReason === "expired" ? " • Time Expired" : "";
+      meta.textContent = `Time: ${timeLabel} • ${dateLabel}${breakdownText}${closeLabel}`;
 
       card.append(head, meta);
 
-      if (missedItems.length > 0) {
-        const details = document.createElement("details");
-        details.className = "history-missed-details";
-        const summary = document.createElement("summary");
-        summary.textContent = `Review Items (${missedItems.length})`;
-        const ul = document.createElement("ul");
+      if (run.attemptId) {
+        const actions = document.createElement("div");
+        actions.className = "history-card-actions";
 
-        missedItems.forEach((m) => {
-          const li = document.createElement("li");
-          const promptStrong = document.createElement("strong");
-          promptStrong.textContent = String(m.prompt ?? "");
-          const userEm = document.createElement("em");
-          userEm.textContent = String(m.userAnswer ?? "(Blank)");
-          const correctStrong = document.createElement("strong");
-          correctStrong.textContent = String(m.correctAnswer ?? "");
+        const detailBtn = document.createElement("button");
+        detailBtn.type = "button";
+        detailBtn.className = "btn btn-secondary btn-sm";
+        detailBtn.textContent = "View Details";
+        detailBtn.addEventListener("click", () => openRunDetail(run.attemptId, detailBtn));
+        actions.appendChild(detailBtn);
 
-          li.append(
-            promptStrong,
-            document.createTextNode(" — Your answer: "),
-            userEm,
-            document.createTextNode(" | Correct: "),
-            correctStrong
-          );
-          ul.appendChild(li);
-        });
+        if (missedItems.length > 0) {
+          const retryBtn = document.createElement("button");
+          retryBtn.type = "button";
+          retryBtn.className = "btn btn-primary btn-sm";
+          retryBtn.textContent = `Retry Missed (${missedItems.length})`;
+          retryBtn.addEventListener("click", () => openRetryPreviewModal(run.attemptId, retryBtn));
+          actions.appendChild(retryBtn);
+        }
 
-        details.append(summary, ul);
-        card.appendChild(details);
+        const expJson = document.createElement("button");
+        expJson.type = "button";
+        expJson.className = "btn btn-ghost btn-sm";
+        expJson.textContent = "JSON";
+        expJson.addEventListener("click", () => runSummaryExport("json", { attemptId: run.attemptId }));
+        actions.appendChild(expJson);
+
+        const expCsv = document.createElement("button");
+        expCsv.type = "button";
+        expCsv.className = "btn btn-ghost btn-sm";
+        expCsv.textContent = "CSV";
+        expCsv.addEventListener("click", () => runSummaryExport("csv", { attemptId: run.attemptId }));
+        actions.appendChild(expCsv);
+
+        card.appendChild(actions);
       }
 
       historyList.appendChild(card);
@@ -2249,16 +2375,260 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   async function loadPastRuns() {
+    historyDetailPanel.classList.add("is-hidden");
+    historyListPanel.classList.remove("is-hidden");
+    state.selectedDetailRun = null;
+
+    applyHistoryFiltersToUi();
+    const filters = readHistoryFiltersFromUi();
     historyStatusNote.textContent = "Loading saved runs...";
     try {
-      const data = await client.getPastRuns();
+      const data = await client.getPastRuns(filters);
       state.pastRuns = Array.isArray(data.runs) ? data.runs : [];
       renderHistoryList(state.pastRuns);
-      historyStatusNote.textContent = `Showing runs stored in ${storageLabel}.`;
+      historyStatusNote.textContent = `Showing ${state.pastRuns.length} saved run(s) stored in ${storageLabel}.`;
     } catch (error) {
       historyStatusNote.textContent = `Could not load history: ${error.message}`;
     }
   }
+
+  async function openRunDetail(attemptId) {
+    try {
+      const res = await client.getRunDetail(attemptId);
+      if (!res || !res.ok || !res.run) {
+        alert("Could not load attempt details.");
+        return;
+      }
+      const run = res.run;
+      state.selectedDetailRun = run;
+
+      const modeLabel = run.mode === "exam" ? "Exam Sim" : "Practice";
+      const bankLabel = run.bankTitle || run.bankId || "SP 301";
+      const retryNote = run.isRetry ? " • Missed-Item Retry" : "";
+      const closeLabel = run.closeReason === "expired" ? " • Expired" : "";
+      detailResultHeading.textContent = `${modeLabel}${retryNote} — ${bankLabel}`;
+      detailResultMeta.textContent = `Recorded: ${run.recordedAt || ""} • Result ID: ${run.resultId || run.attemptId}${closeLabel}`;
+
+      detailScore.textContent = `${run.score} / ${run.total}`;
+      detailAccuracy.textContent = `${run.accuracy}%`;
+      detailBreakdown.textContent = `${run.correctCount}C · ${run.wrongCount}W · ${run.blankCount}B`;
+      detailTime.textContent = formatTime(Number(run.secondsElapsed || 0));
+
+      const missedCount = Array.isArray(run.missed) ? run.missed.length : 0;
+      detailRetryBtn.classList.toggle("is-hidden", missedCount === 0);
+      detailRetryBtn.textContent = `Retry Missed (${missedCount})`;
+
+      const retries = Array.isArray(run.retryAttempts) ? run.retryAttempts : [];
+      if (retries.length > 0) {
+        const parts = retries.map((r) => `${r.score}/${r.total} (${r.accuracy}%)`);
+        detailRetriesText.textContent = `Separate missed-item retries recorded from this run: ${parts.join(", ")} (original ${run.score}/${run.total} preserved unchanged).`;
+        detailRetriesBanner.classList.remove("is-hidden");
+      } else {
+        detailRetriesBanner.classList.add("is-hidden");
+        detailRetriesText.textContent = "";
+      }
+
+      detailItemsList.replaceChildren();
+      const items = Array.isArray(run.items) && run.items.length > 0 ? run.items : run.missed || [];
+      if (items.length === 0) {
+        const li = document.createElement("li");
+        li.textContent = "No item-level breakdown stored for this legacy summary.";
+        detailItemsList.appendChild(li);
+      } else {
+        items.forEach((item, idx) => {
+          const li = document.createElement("li");
+          const statusTag = document.createElement("span");
+          const stClass = item.status === "correct" ? "is-correct" : item.status === "wrong" ? "is-wrong" : "";
+          statusTag.className = `status-pill ${stClass}`.trim();
+          statusTag.textContent =
+            item.status === "correct" ? "Correct" : item.status === "blank" ? "Blank" : "Wrong";
+
+          const revTag = document.createElement("span");
+          revTag.className = "helper-note";
+          revTag.textContent = ` #${idx + 1} · r${item.revisionNumber || 1}${item.isFlagged ? " · ⚑ Flagged" : ""} · ${item.topic || ""}`;
+
+          const promptStrong = document.createElement("strong");
+          promptStrong.textContent = String(item.prompt ?? "");
+
+          const userEm = document.createElement("em");
+          userEm.textContent = String(item.userAnswer ?? "(Blank)");
+
+          const correctStrong = document.createElement("strong");
+          correctStrong.textContent = String(item.correctAnswer ?? "");
+
+          li.append(
+            statusTag,
+            revTag,
+            document.createElement("br"),
+            promptStrong,
+            document.createElement("br"),
+            document.createTextNode("Your answer: "),
+            userEm,
+            document.createTextNode(" • Pinned Key: "),
+            correctStrong
+          );
+          if (item.rationale) {
+            const ratDiv = document.createElement("div");
+            ratDiv.className = "helper-note";
+            ratDiv.textContent = String(item.rationale);
+            li.appendChild(ratDiv);
+          }
+          detailItemsList.appendChild(li);
+        });
+      }
+
+      historyListPanel.classList.add("is-hidden");
+      historyDetailPanel.classList.remove("is-hidden");
+      detailResultHeading.focus();
+    } catch (error) {
+      alert(`Could not load result detail: ${error.message}`);
+    }
+  }
+
+  backToHistoryListBtn.addEventListener("click", () => {
+    // Return to filtered history list with active filters preserved intact (T20)
+    historyDetailPanel.classList.add("is-hidden");
+    historyListPanel.classList.remove("is-hidden");
+    applyHistoryFiltersToUi();
+    document.getElementById("history-heading").focus();
+  });
+
+  [historyBankFilter, historyModeFilter, historyDateFrom, historyDateTo].forEach((el) => {
+    if (el) {
+      el.addEventListener("change", () => {
+        readHistoryFiltersFromUi();
+        loadPastRuns();
+      });
+    }
+  });
+
+  historyResetFiltersBtn.addEventListener("click", () => {
+    state.historyFilters = { bankId: "all", mode: "all", dateFrom: "", dateTo: "" };
+    applyHistoryFiltersToUi();
+    loadPastRuns();
+  });
+
+  // Missed-Item Retry Preview Modal (B13 / S18 / T21 / D05)
+  function closeRetryModal() {
+    retryModal.classList.add("is-hidden");
+    state.pendingRetrySourceId = null;
+    if (state.lastFocusedBeforeModal && typeof state.lastFocusedBeforeModal.focus === "function") {
+      state.lastFocusedBeforeModal.focus();
+    }
+  }
+
+  async function openRetryPreviewModal(sourceAttemptId, triggerEl) {
+    state.lastFocusedBeforeModal = triggerEl || document.activeElement;
+    try {
+      const plan = await client.previewRetry({ sourceAttemptId });
+      if (!plan || !plan.ok) {
+        alert(`Could not prepare retry: ${(plan && plan.error) || "Unknown error"}`);
+        return;
+      }
+
+      state.pendingRetrySourceId = sourceAttemptId;
+      const eligible = Number(plan.eligibleCount || 0);
+      const excluded = Number(plan.excludedCount || 0);
+      const edited = Number(plan.editedCount || 0);
+
+      if (eligible > 0) {
+        retryModalSummary.textContent =
+          `Ready to start a separate ${eligible}-item Practice retry. Your original result stays unchanged in History.`;
+      } else {
+        retryModalSummary.textContent =
+          "No missed items from this attempt are currently eligible to retry. Open Library to unarchive or add questions.";
+      }
+
+      retryExclusionList.replaceChildren();
+      if (excluded > 0 && Array.isArray(plan.excludedItems)) {
+        plan.excludedItems.forEach((ex) => {
+          const li = document.createElement("li");
+          li.textContent = `${ex.prompt || "(Question)"} — ${ex.reasonLabel || ex.reason}`;
+          retryExclusionList.appendChild(li);
+        });
+        retryModalExclusions.classList.remove("is-hidden");
+      } else {
+        retryModalExclusions.classList.add("is-hidden");
+      }
+
+      retryEditedList.replaceChildren();
+      if (edited > 0 && Array.isArray(plan.editedItems)) {
+        retryPolicyNote.textContent =
+          plan.revisionPolicyDescription ||
+          "Edited items use their current published revision for retry while History preserves the original revision.";
+        plan.editedItems.forEach((ed) => {
+          const li = document.createElement("li");
+          li.textContent = `${ed.prompt || "(Question)"} (r${ed.sourceRevisionNumber} → r${ed.currentRevisionNumber})`;
+          retryEditedList.appendChild(li);
+        });
+        retryModalEdits.classList.remove("is-hidden");
+      } else {
+        retryModalEdits.classList.add("is-hidden");
+      }
+
+      retryConfirmBtn.classList.toggle("is-hidden", eligible === 0);
+      retryConfirmBtn.textContent = `Start ${eligible}-Item Retry`;
+      retryOpenLibraryBtn.classList.toggle("is-hidden", eligible > 0);
+
+      retryModal.classList.remove("is-hidden");
+      if (eligible > 0) {
+        retryConfirmBtn.focus();
+      } else {
+        retryOpenLibraryBtn.focus();
+      }
+    } catch (error) {
+      alert(`Could not prepare missed-item retry: ${error.message}`);
+    }
+  }
+
+  retryCancelBtn.addEventListener("click", closeRetryModal);
+  retryOpenLibraryBtn.addEventListener("click", () => {
+    retryModal.classList.add("is-hidden");
+    state.pendingRetrySourceId = null;
+    switchView("library");
+  });
+  retryConfirmBtn.addEventListener("click", () => {
+    const sourceId = state.pendingRetrySourceId;
+    retryModal.classList.add("is-hidden");
+    state.pendingRetrySourceId = null;
+    if (!sourceId) return;
+    executeStartRequest({
+      mode: "practice",
+      sourceAttemptId: sourceId
+    });
+  });
+
+  summaryRetryBtn.addEventListener("click", () => {
+    if (state.lastSummaryRun && state.lastSummaryRun.attemptId) {
+      openRetryPreviewModal(state.lastSummaryRun.attemptId, summaryRetryBtn);
+    }
+  });
+  summaryExportJsonBtn.addEventListener("click", () => {
+    if (state.lastSummaryRun && state.lastSummaryRun.attemptId) {
+      runSummaryExport("json", { attemptId: state.lastSummaryRun.attemptId });
+    }
+  });
+  summaryExportCsvBtn.addEventListener("click", () => {
+    if (state.lastSummaryRun && state.lastSummaryRun.attemptId) {
+      runSummaryExport("csv", { attemptId: state.lastSummaryRun.attemptId });
+    }
+  });
+
+  detailRetryBtn.addEventListener("click", () => {
+    if (state.selectedDetailRun && state.selectedDetailRun.attemptId) {
+      openRetryPreviewModal(state.selectedDetailRun.attemptId, detailRetryBtn);
+    }
+  });
+  detailExportJsonBtn.addEventListener("click", () => {
+    if (state.selectedDetailRun && state.selectedDetailRun.attemptId) {
+      runSummaryExport("json", { attemptId: state.selectedDetailRun.attemptId });
+    }
+  });
+  detailExportCsvBtn.addEventListener("click", () => {
+    if (state.selectedDetailRun && state.selectedDetailRun.attemptId) {
+      runSummaryExport("csv", { attemptId: state.selectedDetailRun.attemptId });
+    }
+  });
 
   clearHistoryBtn.addEventListener("click", async () => {
     if (state.pastRuns.length === 0) {
@@ -2282,65 +2652,8 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  function triggerDownload(filename, mimeType, content) {
-    const blob = new Blob([content], { type: mimeType });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-  }
-
-  function escapeCsvCell(value) {
-    return `"${String(value ?? "").replace(/"/g, '""')}"`;
-  }
-
-  exportJsonBtn.addEventListener("click", () => {
-    const payload = JSON.stringify(
-      { exportType: "quizite-summary", restorableBackup: false, runs: state.pastRuns },
-      null,
-      2
-    );
-    triggerDownload("quizite-summary-runs.json", "application/json;charset=utf-8", payload);
-  });
-
-  exportCsvBtn.addEventListener("click", () => {
-    const headers = [
-      "recordedAt",
-      "mode",
-      "bankId",
-      "topic",
-      "score",
-      "total",
-      "correctCount",
-      "wrongCount",
-      "blankCount",
-      "accuracyPct",
-      "secondsElapsed"
-    ];
-    const rows = state.pastRuns.map((run) => {
-      const total = Number(run.total || 0);
-      const score = Number(run.score || 0);
-      const pct = typeof run.accuracy === "number" ? run.accuracy : total > 0 ? Math.round((score / total) * 100) : 0;
-      return [
-        escapeCsvCell(run.recordedAt || ""),
-        escapeCsvCell(run.mode || "practice"),
-        escapeCsvCell(run.bankId || "sp301"),
-        escapeCsvCell(run.topic || "all"),
-        escapeCsvCell(score),
-        escapeCsvCell(total),
-        escapeCsvCell(run.correctCount ?? score),
-        escapeCsvCell(run.wrongCount ?? 0),
-        escapeCsvCell(run.blankCount ?? 0),
-        escapeCsvCell(pct),
-        escapeCsvCell(Number(run.secondsElapsed || 0))
-      ].join(",");
-    });
-    triggerDownload("quizite-summary-runs.csv", "text/csv;charset=utf-8", [headers.join(","), ...rows].join("\n"));
-  });
+  exportJsonBtn.addEventListener("click", () => runSummaryExport("json", readHistoryFiltersFromUi()));
+  exportCsvBtn.addEventListener("click", () => runSummaryExport("csv", readHistoryFiltersFromUi()));
 
   refreshHistoryBtn.addEventListener("click", loadPastRuns);
   viewHistoryBtn.addEventListener("click", () => switchView("history"));
@@ -2382,6 +2695,11 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!abandonModal.classList.contains("is-hidden")) {
         event.preventDefault();
         closeAbandonModal();
+        return;
+      }
+      if (!retryModal.classList.contains("is-hidden")) {
+        event.preventDefault();
+        closeRetryModal();
         return;
       }
     }

@@ -1070,6 +1070,63 @@ body {
   font-size: 0.88rem;
 }
 
+/* M4 History Filters, Result Detail & Retry Preview */
+.history-filter-bar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+  gap: 0.65rem;
+  align-items: end;
+  padding: 0.85rem;
+  margin: 0.75rem 0;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background: var(--bg-page);
+}
+
+.history-filter-actions {
+  display: flex;
+  align-items: center;
+}
+
+.history-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-top: 0.6rem;
+}
+
+.status-pill.is-correct {
+  background: var(--status-correct-bg);
+  border-color: var(--status-correct-border);
+  color: var(--status-correct-text);
+}
+
+.status-pill.is-wrong {
+  background: var(--status-wrong-bg);
+  border-color: var(--status-wrong-border);
+  color: var(--status-wrong-text);
+}
+
+.detail-metrics {
+  margin: 0.9rem 0;
+}
+
+.retry-notice-list {
+  margin: 0.4rem 0 0;
+  padding-left: 1.1rem;
+  font-size: 0.88rem;
+}
+
+.retry-notice-list li {
+  margin-bottom: 0.25rem;
+}
+
+@media (max-width: 900px) {
+  .history-filter-bar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 640px) {
   .app-shell.is-drawer-open .sidebar-drawer {
     position: fixed;
@@ -1092,6 +1149,7 @@ body {
 
   .setup-grid,
   .filter-bar,
+  .history-filter-bar,
   .bank-grid {
     grid-template-columns: 1fr;
   }

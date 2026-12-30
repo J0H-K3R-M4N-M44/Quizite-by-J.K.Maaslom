@@ -397,6 +397,7 @@ function quizite_find_resumable_attempt_id(PDO $pdo, ?string $sessionAttemptId =
 function quizite_create_attempt(PDO $pdo, array $input, array $preferences): array
 {
     $quickReview = !empty($input['quickReview']);
+    $sourceAttemptId = isset($input['sourceAttemptId']) ? trim((string) $input['sourceAttemptId']) : '';
     $mode = $quickReview ? 'practice' : (($input['mode'] ?? 'practice') === 'exam' ? 'exam' : 'practice');
     $bankId = isset($input['bankId']) && trim((string) $input['bankId']) !== ''
         ? trim((string) $input['bankId'])
@@ -408,15 +409,33 @@ function quizite_create_attempt(PDO $pdo, array $input, array $preferences): arr
         ? strtolower(trim((string) $input['type']))
         : 'all';
 
-    if ($topic === 'missed') {
-        $mode = 'practice';
-    }
+    $isRetry = ($sourceAttemptId !== '' || $topic === 'missed');
+    $retryPlan = null;
 
-    $eligible = quizite_select_eligible_questions($pdo, [
-        'bankId' => $bankId,
-        'topic'  => $topic,
-        'type'   => $type,
-    ]);
+    if ($isRetry) {
+        $mode = 'practice';
+        if ($sourceAttemptId !== '') {
+            $topic = 'missed';
+        }
+        $retryPlan = quizite_prepare_retry_plan(
+            $pdo,
+            $sourceAttemptId !== '' ? $sourceAttemptId : null,
+            ['bankId' => $sourceAttemptId !== '' ? 'all' : $bankId, 'type' => $type]
+        );
+        if (empty($retryPlan['ok'])) {
+            return $retryPlan;
+        }
+        if ($sourceAttemptId !== '' && !empty($retryPlan['sourceBankId'])) {
+            $bankId = (string) $retryPlan['sourceBankId'];
+        }
+        $eligible = $retryPlan['eligibleQuestions'] ?? [];
+    } else {
+        $eligible = quizite_select_eligible_questions($pdo, [
+            'bankId' => $bankId,
+            'topic'  => $topic,
+            'type'   => $type,
+        ]);
+    }
     $eligibleCount = count($eligible);
 
     $requestedCount = null;
@@ -430,16 +449,30 @@ function quizite_create_attempt(PDO $pdo, array $input, array $preferences): arr
     }
 
     if ($eligibleCount === 0) {
-        $msg = ($topic === 'missed')
-            ? 'No previously missed questions found yet. Complete a run with missed items first.'
-            : 'No published questions match your current filters. Reset filters to see available items.';
+        if ($isRetry && is_array($retryPlan)) {
+            $excludedCount = (int) ($retryPlan['excludedCount'] ?? 0);
+            $msg = $excludedCount > 0
+                ? "None of the {$excludedCount} missed item(s) are currently eligible (all archived or unpublished). Open Library to review or restore items."
+                : 'No previously missed questions found yet. Complete a run with missed items first.';
+            return [
+                'ok'             => false,
+                'httpStatus'     => 200,
+                'code'           => 'ZERO_MATCHES',
+                'eligibleCount'  => 0,
+                'excludedCount'  => $excludedCount,
+                'excludedItems'  => $retryPlan['excludedItems'] ?? [],
+                'suggestLibrary' => ($excludedCount > 0),
+                'requestedCount' => $requestedCount,
+                'error'          => $msg,
+            ];
+        }
         return [
             'ok'             => false,
-            'httpStatus'     => ($topic === 'missed') ? 404 : 200,
+            'httpStatus'     => 200,
             'code'           => 'ZERO_MATCHES',
             'eligibleCount'  => 0,
             'requestedCount' => $requestedCount,
-            'error'          => $msg,
+            'error'          => 'No published questions match your current filters. Reset filters to see available items.',
         ];
     }
 
@@ -480,6 +513,10 @@ function quizite_create_attempt(PDO $pdo, array $input, array $preferences): arr
         'topic'                  => $topic,
         'type'                   => $type,
         'quickReview'            => $quickReview,
+        'isRetry'                => $isRetry,
+        'sourceAttemptId'        => $sourceAttemptId !== '' ? $sourceAttemptId : null,
+        'retryRevisionPolicy'    => $isRetry ? 'current_published_with_preview' : null,
+        'editedSinceSourceCount' => is_array($retryPlan) ? (int) ($retryPlan['editedCount'] ?? 0) : 0,
         'confirmIdentification'  => !empty($preferences['confirmIdentification']),
         'examSecondsPerQuestion' => $examSecPerQ,
         'examTotalSeconds'       => $examTotalSeconds,
@@ -502,6 +539,7 @@ function quizite_create_attempt(PDO $pdo, array $input, array $preferences): arr
         $now,
         $deadlineAt,
         $frozenPolicy,
+        $sourceAttemptId,
         $forceKeyPosition,
         &$rngState
     ): void {
@@ -513,7 +551,7 @@ function quizite_create_attempt(PDO $pdo, array $input, array $preferences): arr
 
         $tx->prepare(
             'INSERT INTO attempts (id, bank_id, mode, topic_filter, status, started_at, deadline_at, policy_json, source_attempt_id, created_at, updated_at)
-             VALUES (:id, :b, :m, :tf, :st, :sa, :dl, :pol, NULL, :c, :u)'
+             VALUES (:id, :b, :m, :tf, :st, :sa, :dl, :pol, :src, :c, :u)'
         )->execute([
             ':id'  => $attemptId,
             ':b'   => $anchorBankId,
@@ -523,6 +561,7 @@ function quizite_create_attempt(PDO $pdo, array $input, array $preferences): arr
             ':sa'  => $now,
             ':dl'  => $deadlineAt,
             ':pol' => json_encode($frozenPolicy, JSON_UNESCAPED_UNICODE),
+            ':src' => $sourceAttemptId !== '' ? $sourceAttemptId : null,
             ':c'   => $now,
             ':u'   => $now,
         ]);
@@ -807,6 +846,10 @@ function quizite_load_attempt(PDO $pdo, string $attemptId): ?array
         'topic'            => (string) ($policy['topic'] ?? $attempt['topic_filter']),
         'type'             => (string) ($policy['type'] ?? 'all'),
         'quickReview'      => !empty($policy['quickReview']),
+        'isRetry'          => !empty($policy['isRetry']) || !empty($attempt['source_attempt_id']),
+        'sourceAttemptId'  => !empty($attempt['source_attempt_id'])
+            ? (string) $attempt['source_attempt_id']
+            : (isset($policy['sourceAttemptId']) && $policy['sourceAttemptId'] !== '' ? (string) $policy['sourceAttemptId'] : null),
         'startedAt'        => (string) $attempt['started_at'],
         'deadlineAt'       => $attempt['deadline_at'] !== null ? (string) $attempt['deadline_at'] : null,
         'serverNow'        => $serverNow,
@@ -1695,13 +1738,13 @@ function quizite_finish_attempt(
 }
 
 /**
- * Format a persisted attempt + attempt_results row into the unified Quizite run shape.
+ * Format a persisted attempt + attempt_results row into the unified Quizite run shape (B13/S17).
  *
  * @param array<string, mixed> $attempt
  * @param array<string, mixed> $result
  * @return array<string, mixed>
  */
-function quizite_format_result_record(array $attempt, array $result): array
+function quizite_format_result_record(array $attempt, array $result, bool $includeItems = false): array
 {
     $summary = json_decode((string) ($result['summary_json'] ?? '{}'), true);
     if (!is_array($summary)) {
@@ -1714,48 +1757,484 @@ function quizite_format_result_record(array $attempt, array $result): array
         : ($total > 0 ? (int) round(($score / $total) * 100) : 0);
 
     $attemptId = (string) $attempt['id'];
+    $sourceAttemptId = isset($attempt['source_attempt_id']) && trim((string) $attempt['source_attempt_id']) !== ''
+        ? (string) $attempt['source_attempt_id']
+        : null;
 
-    return [
-        'resultId'       => 'res-' . $attemptId,
-        'attemptId'      => $attemptId,
-        'bankId'         => (string) ($summary['bankId'] ?? $attempt['bank_id']),
-        'mode'           => (string) $attempt['mode'],
-        'topic'          => (string) ($summary['topic'] ?? $attempt['topic_filter']),
-        'score'          => $score,
-        'total'          => $total,
-        'correctCount'   => (int) ($result['correct_count'] ?? $score),
-        'wrongCount'     => (int) ($result['wrong_count'] ?? 0),
-        'blankCount'     => (int) ($result['blank_count'] ?? 0),
-        'accuracy'       => $accuracy,
-        'cleanSweep'     => (bool) ($summary['cleanSweep'] ?? ($total > 0 && $score === $total)),
-        'secondsElapsed' => (int) ($result['seconds_elapsed'] ?? 0),
-        'closeReason'    => (string) ($result['close_reason'] ?? 'manual'),
-        'missed'         => isset($summary['missed']) && is_array($summary['missed']) ? $summary['missed'] : [],
-        'recordedAt'     => (string) ($result['closed_at'] ?? ''),
+    $record = [
+        'resultId'        => 'res-' . $attemptId,
+        'attemptId'       => $attemptId,
+        'bankId'          => (string) ($summary['bankId'] ?? $attempt['bank_id']),
+        'bankTitle'       => isset($attempt['bank_title']) && trim((string) $attempt['bank_title']) !== ''
+            ? (string) $attempt['bank_title']
+            : null,
+        'mode'            => (string) $attempt['mode'],
+        'topic'           => (string) ($summary['topic'] ?? $attempt['topic_filter']),
+        'isRetry'         => ($sourceAttemptId !== null) || (($summary['topic'] ?? $attempt['topic_filter']) === 'missed'),
+        'sourceAttemptId' => $sourceAttemptId,
+        'score'           => $score,
+        'total'           => $total,
+        'correctCount'    => (int) ($result['correct_count'] ?? $score),
+        'wrongCount'      => (int) ($result['wrong_count'] ?? 0),
+        'blankCount'      => (int) ($result['blank_count'] ?? 0),
+        'accuracy'        => $accuracy,
+        'cleanSweep'      => (bool) ($summary['cleanSweep'] ?? ($total > 0 && $score === $total)),
+        'secondsElapsed'  => (int) ($result['seconds_elapsed'] ?? 0),
+        'closeReason'     => (string) ($result['close_reason'] ?? 'manual'),
+        'missed'          => isset($summary['missed']) && is_array($summary['missed']) ? $summary['missed'] : [],
+        'recordedAt'      => (string) ($result['closed_at'] ?? ''),
     ];
+
+    if ($includeItems) {
+        $record['items'] = isset($summary['items']) && is_array($summary['items']) ? $summary['items'] : [];
+    }
+
+    return $record;
 }
 
 /**
- * List all saved durable v1 results newest-first.
+ * Normalize a YYYY-MM-DD date string for UTC history filtering.
+ */
+function quizite_normalize_date_filter(?string $raw): string
+{
+    if ($raw === null) {
+        return '';
+    }
+    $clean = trim($raw);
+    return preg_match('/^\d{4}-\d{2}-\d{2}$/', $clean) === 1 ? $clean : '';
+}
+
+/**
+ * List saved durable v1 results newest-first with optional bank, mode, and UTC date filters (B13/S17/T20).
+ *
+ * @param array<string, mixed> $filters
+ * @return list<array<string, mixed>>
+ */
+function quizite_list_results(PDO $pdo, array $filters = [], bool $includeItems = false): array
+{
+    $bankId = isset($filters['bankId']) ? trim((string) $filters['bankId']) : '';
+    $mode = isset($filters['mode']) ? strtolower(trim((string) $filters['mode'])) : '';
+    $dateFrom = quizite_normalize_date_filter(isset($filters['dateFrom']) ? (string) $filters['dateFrom'] : null);
+    $dateTo = quizite_normalize_date_filter(isset($filters['dateTo']) ? (string) $filters['dateTo'] : null);
+
+    $sql = 'SELECT a.id, a.bank_id, a.mode, a.topic_filter, a.source_attempt_id, a.created_at,
+                   b.title AS bank_title,
+                   r.closed_at, r.close_reason, r.correct_count, r.wrong_count, r.blank_count,
+                   r.score_points, r.total_points, r.seconds_elapsed, r.summary_json
+            FROM attempts a
+            JOIN attempt_results r ON r.attempt_id = a.id
+            LEFT JOIN banks b ON b.id = a.bank_id
+            WHERE 1=1';
+    $params = [];
+
+    if ($bankId !== '' && $bankId !== 'all') {
+        $sql .= ' AND a.bank_id = :bank';
+        $params[':bank'] = $bankId;
+    }
+    if (in_array($mode, ['practice', 'exam'], true)) {
+        $sql .= ' AND a.mode = :mode';
+        $params[':mode'] = $mode;
+    }
+    if ($dateFrom !== '') {
+        $sql .= ' AND r.closed_at >= :df';
+        $params[':df'] = $dateFrom . 'T00:00:00Z';
+    }
+    if ($dateTo !== '') {
+        $sql .= ' AND r.closed_at <= :dt';
+        $params[':dt'] = $dateTo . 'T23:59:59Z';
+    }
+
+    $sql .= ' ORDER BY r.closed_at DESC, a.created_at DESC';
+
+    $stmt = $pdo->prepare($sql);
+    $stmt->execute($params);
+    $rows = $stmt->fetchAll();
+
+    $out = [];
+    foreach ($rows as $row) {
+        $out[] = quizite_format_result_record($row, $row, $includeItems);
+    }
+    return $out;
+}
+
+/**
+ * List all saved durable v1 results newest-first (backward-compatible wrapper).
  *
  * @return list<array<string, mixed>>
  */
 function quizite_list_all_results(PDO $pdo): array
 {
-    $rows = $pdo->query(
-        'SELECT a.id, a.bank_id, a.mode, a.topic_filter,
+    return quizite_list_results($pdo, [], false);
+}
+
+/**
+ * Load a single persisted attempt result with full revision-pinned item breakdown and linked retry summaries (B13/S17/T20).
+ *
+ * @return array<string, mixed>|null
+ */
+function quizite_get_result_detail(PDO $pdo, string $attemptId): ?array
+{
+    $stmt = $pdo->prepare(
+        'SELECT a.id, a.bank_id, a.mode, a.topic_filter, a.source_attempt_id, a.created_at,
+                b.title AS bank_title,
                 r.closed_at, r.close_reason, r.correct_count, r.wrong_count, r.blank_count,
                 r.score_points, r.total_points, r.seconds_elapsed, r.summary_json
          FROM attempts a
          JOIN attempt_results r ON r.attempt_id = a.id
-         ORDER BY r.closed_at DESC'
-    )->fetchAll();
-
-    $out = [];
-    foreach ($rows as $row) {
-        $out[] = quizite_format_result_record($row, $row);
+         LEFT JOIN banks b ON b.id = a.bank_id
+         WHERE a.id = :id
+         LIMIT 1'
+    );
+    $stmt->execute([':id' => $attemptId]);
+    $row = $stmt->fetch();
+    if ($row === false) {
+        return null;
     }
-    return $out;
+
+    $detail = quizite_format_result_record($row, $row, true);
+
+    // Attach lightweight links to separate retry attempts created from this source run
+    $childStmt = $pdo->prepare(
+        'SELECT a.id, r.closed_at, r.score_points, r.total_points, r.correct_count, r.wrong_count, r.blank_count
+         FROM attempts a
+         JOIN attempt_results r ON r.attempt_id = a.id
+         WHERE a.source_attempt_id = :sid
+         ORDER BY r.closed_at DESC'
+    );
+    $childStmt->execute([':sid' => $attemptId]);
+    $retries = [];
+    foreach ($childStmt->fetchAll() as $cRow) {
+        $cTotal = (int) $cRow['total_points'];
+        $cScore = (int) $cRow['score_points'];
+        $retries[] = [
+            'attemptId'    => (string) $cRow['id'],
+            'resultId'     => 'res-' . (string) $cRow['id'],
+            'score'        => $cScore,
+            'total'        => $cTotal,
+            'accuracy'     => $cTotal > 0 ? (int) round(($cScore / $cTotal) * 100) : 0,
+            'recordedAt'   => (string) $cRow['closed_at'],
+        ];
+    }
+    $detail['retryAttempts'] = $retries;
+
+    return $detail;
+}
+
+/**
+ * Prepare a missed-item retry plan for a specific source attempt OR overlapping history runs (B13/S18/T21/D05).
+ * Policy (D05):
+ *   - History always keeps original pinned revisions untouched.
+ *   - Retries deduplicate strictly by stable question_uid, exclude archived/draft items with explicit reasons,
+ *     and use current published revisions while disclosing any edited items (r1 -> r2) upfront in the preview.
+ *
+ * @param array<string, mixed> $filters
+ * @return array<string, mixed>
+ */
+function quizite_prepare_retry_plan(PDO $pdo, ?string $sourceAttemptId = null, array $filters = []): array
+{
+    $sourceBankId = null;
+    $uniqueMissed = []; // keyed by question_uid (or fallback prompt key)
+
+    if ($sourceAttemptId !== null && trim($sourceAttemptId) !== '') {
+        $srcId = trim($sourceAttemptId);
+        $detail = quizite_get_result_detail($pdo, $srcId);
+        if ($detail === null) {
+            return ['ok' => false, 'httpStatus' => 404, 'error' => 'Source result not found for retry.'];
+        }
+        $sourceBankId = (string) ($detail['bankId'] ?? 'sp301');
+        foreach ((array) ($detail['missed'] ?? []) as $m) {
+            if (!is_array($m)) {
+                continue;
+            }
+            $uid = trim((string) ($m['questionUid'] ?? ''));
+            $key = $uid !== '' ? $uid : ('legacy:' . (int) ($m['questionId'] ?? 0) . ':' . trim((string) ($m['prompt'] ?? '')));
+            if (!isset($uniqueMissed[$key])) {
+                $uniqueMissed[$key] = $m;
+            }
+        }
+    } else {
+        $runs = quizite_list_results($pdo, [
+            'bankId' => $filters['bankId'] ?? 'all',
+            'mode'   => $filters['mode'] ?? '',
+        ], false);
+        foreach ($runs as $run) {
+            foreach ((array) ($run['missed'] ?? []) as $m) {
+                if (!is_array($m)) {
+                    continue;
+                }
+                $uid = trim((string) ($m['questionUid'] ?? ''));
+                $key = $uid !== '' ? $uid : ('legacy:' . (int) ($m['questionId'] ?? 0) . ':' . trim((string) ($m['prompt'] ?? '')));
+                // Newest-first ordering keeps most recent source revision metadata per question_uid without duplicates
+                if (!isset($uniqueMissed[$key])) {
+                    $uniqueMissed[$key] = $m;
+                }
+            }
+        }
+    }
+
+    $typeFilter = isset($filters['type']) ? strtolower(trim((string) $filters['type'])) : 'all';
+
+    $qByUidStmt = $pdo->prepare(
+        'SELECT q.id AS question_uid, q.bank_id, q.legacy_source_id, q.status AS q_status, q.current_revision_id,
+                b.is_archived AS bank_archived,
+                r.id AS rev_id, r.revision_number, r.state AS rev_state, r.topic, r.q_type,
+                r.prompt, r.correct_answer, r.aliases_json, r.case_sensitive, r.rationale
+         FROM questions q
+         JOIN banks b ON b.id = q.bank_id
+         LEFT JOIN question_revisions r ON r.id = q.current_revision_id
+         WHERE q.id = :uid
+         LIMIT 1'
+    );
+    $qByLegacyStmt = $pdo->prepare(
+        'SELECT q.id AS question_uid, q.bank_id, q.legacy_source_id, q.status AS q_status, q.current_revision_id,
+                b.is_archived AS bank_archived,
+                r.id AS rev_id, r.revision_number, r.state AS rev_state, r.topic, r.q_type,
+                r.prompt, r.correct_answer, r.aliases_json, r.case_sensitive, r.rationale
+         FROM questions q
+         JOIN banks b ON b.id = q.bank_id
+         LEFT JOIN question_revisions r ON r.id = q.current_revision_id
+         WHERE q.legacy_source_id = :lid
+         LIMIT 1'
+    );
+    $choiceStmt = $pdo->prepare(
+        'SELECT id, ordinal, choice_text, is_correct FROM question_choices WHERE revision_id = :rid ORDER BY ordinal ASC'
+    );
+
+    $eligibleQuestions = [];
+    $excludedItems = [];
+    $editedItems = [];
+    $seenResolvedUids = [];
+
+    foreach ($uniqueMissed as $idx => $m) {
+        $uid = trim((string) ($m['questionUid'] ?? ''));
+        $lid = isset($m['questionId']) ? (int) $m['questionId'] : 0;
+        $srcPrompt = (string) ($m['prompt'] ?? '(Untitled question)');
+        $srcRevId = isset($m['revisionId']) ? (string) $m['revisionId'] : '';
+        $srcRevNum = isset($m['revisionNumber']) ? (int) $m['revisionNumber'] : 0;
+
+        $row = false;
+        if ($uid !== '') {
+            $qByUidStmt->execute([':uid' => $uid]);
+            $row = $qByUidStmt->fetch();
+        } elseif ($lid > 0) {
+            $qByLegacyStmt->execute([':lid' => $lid]);
+            $row = $qByLegacyStmt->fetch();
+        }
+
+        if ($row === false) {
+            $excludedItems[] = [
+                'questionUid' => $uid,
+                'prompt'      => $srcPrompt,
+                'reason'      => 'removed',
+                'reasonLabel' => 'Question is no longer in the library',
+            ];
+            continue;
+        }
+
+        $resolvedUid = (string) $row['question_uid'];
+        if (isset($seenResolvedUids[$resolvedUid])) {
+            continue;
+        }
+        $seenResolvedUids[$resolvedUid] = true;
+
+        if (!empty($row['bank_archived'])) {
+            $excludedItems[] = [
+                'questionUid' => $resolvedUid,
+                'prompt'      => (string) ($row['prompt'] ?: $srcPrompt),
+                'reason'      => 'bank_archived',
+                'reasonLabel' => 'Parent bank is archived',
+            ];
+            continue;
+        }
+
+        if ((string) $row['q_status'] !== 'published' || (string) ($row['rev_state'] ?? '') !== 'published') {
+            $statusWord = (string) $row['q_status'];
+            $excludedItems[] = [
+                'questionUid' => $resolvedUid,
+                'prompt'      => (string) ($row['prompt'] ?: $srcPrompt),
+                'reason'      => $statusWord === 'archived' ? 'archived' : 'draft',
+                'reasonLabel' => $statusWord === 'archived'
+                    ? 'Archived (excluded from future study)'
+                    : 'Draft (unpublished)',
+            ];
+            continue;
+        }
+
+        $qType = ($row['q_type'] === 'identification') ? 'identification' : 'mcq';
+        if (in_array($typeFilter, ['mcq', 'identification'], true) && $qType !== $typeFilter) {
+            continue;
+        }
+
+        // D05 edited-question detection: compare source pinned revision against current published revision
+        $curRevId = (string) $row['rev_id'];
+        $curRevNum = (int) $row['revision_number'];
+        if (($srcRevId !== '' && $srcRevId !== $curRevId) || ($srcRevNum > 0 && $curRevNum > $srcRevNum)) {
+            $editedItems[] = [
+                'questionUid'           => $resolvedUid,
+                'prompt'                => (string) $row['prompt'],
+                'sourceRevisionNumber'  => $srcRevNum > 0 ? $srcRevNum : 1,
+                'currentRevisionNumber' => $curRevNum,
+                'policyNote'            => 'Retry uses the current published revision while History preserves your original revision.',
+            ];
+        }
+
+        $item = [
+            'id'             => $row['legacy_source_id'] !== null ? (int) $row['legacy_source_id'] : ($idx + 1),
+            'questionUid'    => $resolvedUid,
+            'bankId'         => (string) $row['bank_id'],
+            'revisionId'     => $curRevId,
+            'revisionNumber' => $curRevNum,
+            'topic'          => (string) $row['topic'],
+            'type'           => $qType,
+            'prompt'         => (string) $row['prompt'],
+            'rationale'      => (string) $row['rationale'],
+        ];
+
+        if ($qType === 'mcq') {
+            $choiceStmt->execute([':rid' => $curRevId]);
+            $choices = [];
+            foreach ($choiceStmt->fetchAll() as $c) {
+                $choices[] = [
+                    'id'        => (string) $c['id'],
+                    'ordinal'   => (int) $c['ordinal'],
+                    'text'      => (string) $c['choice_text'],
+                    'isCorrect' => !empty($c['is_correct']),
+                ];
+            }
+            $item['choices'] = $choices;
+        } else {
+            $aliases = [];
+            if (!empty($row['aliases_json'])) {
+                $dec = json_decode((string) $row['aliases_json'], true);
+                if (is_array($dec)) {
+                    $aliases = array_values(array_map('strval', $dec));
+                }
+            }
+            $item['answer'] = (string) ($row['correct_answer'] ?? '');
+            $item['aliases'] = $aliases;
+            $item['caseSensitive'] = !empty($row['case_sensitive']);
+        }
+
+        $eligibleQuestions[] = $item;
+    }
+
+    return [
+        'ok'                        => true,
+        'sourceAttemptId'           => $sourceAttemptId !== null && trim($sourceAttemptId) !== '' ? trim($sourceAttemptId) : null,
+        'sourceBankId'              => $sourceBankId,
+        'sourceMissedCount'         => count($uniqueMissed),
+        'eligibleCount'             => count($eligibleQuestions),
+        'excludedCount'             => count($excludedItems),
+        'excludedItems'             => $excludedItems,
+        'editedCount'               => count($editedItems),
+        'editedItems'               => $editedItems,
+        'suggestLibrary'            => (count($eligibleQuestions) === 0 && count($excludedItems) > 0),
+        'revisionPolicy'            => 'current_published_with_preview',
+        'revisionPolicyDescription' => 'History keeps original pinned revisions; missed-item retries use current published revisions and disclose edited items upfront (D05).',
+        'eligibleQuestionUids'      => array_values(array_map(static fn (array $q): string => (string) $q['questionUid'], $eligibleQuestions)),
+        'eligibleQuestions'         => $eligibleQuestions,
+    ];
+}
+
+/**
+ * RFC-4180 CSV cell escaping with spreadsheet formula neutralization on free-text fields (B14).
+ */
+function quizite_escape_csv_cell(string $value, bool $neutralizeFormula = false): string
+{
+    $safe = $value;
+    if ($neutralizeFormula && $safe !== '' && in_array($safe[0], ['=', '+', '-', '@'], true)) {
+        $safe = "'" . $safe;
+    }
+    return '"' . str_replace('"', '""', $safe) . '"';
+}
+
+/**
+ * Build a clearly labeled summary-only JSON export payload (B14/S20/T24).
+ * Explicitly marked restorableBackup=false so M5 restore rejects summary exports cleanly.
+ *
+ * @param list<array<string, mixed>> $runs
+ * @param array<string, mixed> $filters
+ * @return array<string, mixed>
+ */
+function quizite_build_summary_export_json(array $runs, array $filters = []): array
+{
+    return [
+        'exportType'       => 'quizite-summary',
+        'schemaType'       => 'summary-only',
+        'formatVersion'    => '1',
+        'restorableBackup' => false,
+        'warning'          => 'Summary export only. Not a workspace backup and cannot be used to restore Quizite data.',
+        'exportedAt'       => quizite_iso_from_ts(quizite_now_ts()),
+        'filters'          => $filters,
+        'runCount'         => count($runs),
+        'runs'             => $runs,
+    ];
+}
+
+/**
+ * Build a clearly labeled summary-only RFC-4180 CSV export matching JSON dates and totals (B14/S20/T24).
+ *
+ * @param list<array<string, mixed>> $runs
+ */
+function quizite_build_summary_export_csv(array $runs): string
+{
+    $headers = [
+        'exportType',
+        'restorableBackup',
+        'resultId',
+        'attemptId',
+        'recordedAt',
+        'mode',
+        'bankId',
+        'topic',
+        'score',
+        'total',
+        'correctCount',
+        'wrongCount',
+        'blankCount',
+        'accuracyPct',
+        'closeReason',
+        'secondsElapsed',
+        'isRetry',
+        'sourceAttemptId',
+    ];
+
+    $lines = [implode(',', $headers)];
+
+    foreach ($runs as $run) {
+        $total = (int) ($run['total'] ?? 0);
+        $score = (int) ($run['score'] ?? 0);
+        $correct = (int) ($run['correctCount'] ?? $score);
+        $wrong = (int) ($run['wrongCount'] ?? 0);
+        $blank = (int) ($run['blankCount'] ?? max(0, $total - $correct - $wrong));
+        $accuracy = isset($run['accuracy'])
+            ? (int) $run['accuracy']
+            : ($total > 0 ? (int) round(($correct / $total) * 100) : 0);
+
+        $row = [
+            quizite_escape_csv_cell('quizite-summary'),
+            quizite_escape_csv_cell('false'),
+            quizite_escape_csv_cell((string) ($run['resultId'] ?? '')),
+            quizite_escape_csv_cell((string) ($run['attemptId'] ?? '')),
+            quizite_escape_csv_cell((string) ($run['recordedAt'] ?? '')),
+            quizite_escape_csv_cell((string) ($run['mode'] ?? 'practice')),
+            quizite_escape_csv_cell((string) ($run['bankId'] ?? 'sp301')),
+            quizite_escape_csv_cell((string) ($run['topic'] ?? 'all'), true),
+            quizite_escape_csv_cell((string) $score),
+            quizite_escape_csv_cell((string) $total),
+            quizite_escape_csv_cell((string) $correct),
+            quizite_escape_csv_cell((string) $wrong),
+            quizite_escape_csv_cell((string) $blank),
+            quizite_escape_csv_cell((string) $accuracy),
+            quizite_escape_csv_cell((string) ($run['closeReason'] ?? 'manual')),
+            quizite_escape_csv_cell((string) ((int) ($run['secondsElapsed'] ?? 0))),
+            quizite_escape_csv_cell(!empty($run['isRetry']) ? 'true' : 'false'),
+            quizite_escape_csv_cell((string) ($run['sourceAttemptId'] ?? '')),
+        ];
+        $lines[] = implode(',', $row);
+    }
+
+    return implode("\n", $lines) . "\n";
 }
 
 /**
